@@ -1,0 +1,224 @@
+{
+  "session_tag": "20261130_102300",
+  "rules": [
+    "marker pen,pen -> white_box:white box,white container,white tray",
+    "orange plastic cup,plastic cup -> brown_box:cardboard box,brown cardboard box"
+  ],
+  "grip_max_lead_mm": 3.5,
+  "gemini_runtime_intervention_s": 0.0,
+  "hardware_init_s": 1.2934,
+  "final_return_s": 4.4323,
+  "session_total_s": 72.8958,
+  "items_sorted": 2,
+  "items_remaining": 0,
+  "session_error": "",
+  "video_mp4": null,
+  "video_h264_mp4": "outputs/sorting/20261130_102300/sorting_20261130_102300_full_h264.mp4",
+  "sheet_png": "outputs/sorting/20261130_102300/sorting_20261130_102300_full_sheet.png",
+  "cycles": [
+    {
+      "cycle": 1,
+      "item_label": "orange plastic cup",
+      "target_box": "brown_box",
+      "pick_xy_m": [
+        -0.0921,
+        0.2824
+      ],
+      "drop_xy_m": [
+        -0.3541,
+        0.4104
+      ],
+      "gripper_telemetry": {
+        "pre_pick_hold": {
+          "position_mm": 79.84,
+          "force_n": -2.56,
+          "target_mm": 80.0,
+          "cmd_mm": 80.0
+        },
+        "grasp_hold": {
+          "position_mm": 25.53,
+          "force_n": 1.1,
+          "target_mm": 25.41,
+          "cmd_mm": 25.41
+        },
+        "lift": {
+          "position_mm": 25.53,
+          "force_n": 1.0,
+          "target_mm": 25.41,
+          "cmd_mm": 25.41
+        },
+        "release_hold": {
+          "position_mm": 78.74,
+          "force_n": -2.22,
+          "target_mm": 80.0,
+          "cmd_mm": 80.0
+        }
+      },
+      "removed_from_pick_spot": false,
+      "items_remaining_after": 2,
+      "execution_result": {
+        "status": "done",
+        "stage": "full",
+        "item": "orange plastic cup",
+        "grip_norm": 0.31763639706382973,
+        "drop_target_xy": [
+          -0.3541142866174836,
+          0.41041618526213003
+        ],
+        "skip_unfold_entry": false,
+        "skip_unfold_exit": false,
+        "steps": 1014,
+        "avg_step_ms": 20.02
+      },
+      "artifacts": {
+        "before": "outputs/sorting/20261130_102300/sort_20261130_102300_c01_before.png",
+        "after": "outputs/sorting/20261130_102300/sort_20261130_102300_c01_after.png"
+      },
+      "timing_s": {
+        "capture_s": 0.3177,
+        "sam3_wall_s": 1.1508,
+        "rgbd_localize_s": 0.1501,
+        "ik_plan_s": 0.4474,
+        "motion_s": 20.3825,
+        "verify_s": 2.0758,
+        "cycle_total_s": 24.5472
+      }
+    },
+    {
+      "cycle": 2,
+      "item_label": "orange plastic cup",
+      "target_box": "brown_box",
+      "pick_xy_m": [
+        -0.1117,
+        0.2812
+      ],
+      "drop_xy_m": [
+        -0.357,
+        0.4033
+      ],
+      "gripper_telemetry": {
+        "pre_pick_hold": {
+          "position_mm": 79.89,
+          "force_n": -1.73,
+          "target_mm": 80.0,
+          "cmd_mm": 80.0
+        },
+        "grasp_hold": {
+          "position_mm": 76.08,
+          "force_n": 42.17,
+          "target_mm": 29.98,
+          "cmd_mm": 72.58
+        },
+        "lift": {
+          "position_mm": 75.83,
+          "force_n": 42.03,
+          "target_mm": 29.98,
+          "cmd_mm": 72.33
+        },
+        "release_hold": {
+          "position_mm": 79.86,
+          "force_n": -2.08,
+          "target_mm": 80.0,
+          "cmd_mm": 80.0
+        }
+      },
+      "removed_from_pick_spot": true,
+      "items_remaining_after": 1,
+      "execution_result": {
+        "status": "done",
+        "stage": "full",
+        "item": "orange plastic cup",
+        "grip_norm": 0.37476211745790966,
+        "drop_target_xy": [
+          -0.3570194722296122,
+          0.40325497918867276
+        ],
+        "skip_unfold_entry": false,
+        "skip_unfold_exit": false,
+        "steps": 863,
+        "avg_step_ms": 20.02
+      },
+      "artifacts": {
+        "before": "outputs/sorting/20261130_102300/sort_20261130_102300_c02_before.png",
+        "after": "outputs/sorting/20261130_102300/sort_20261130_102300_c02_after.png"
+      },
+      "timing_s": {
+        "capture_s": 0.0,
+        "sam3_wall_s": 0.0,
+        "rgbd_localize_s": 0.0,
+        "ik_plan_s": 0.4308,
+        "motion_s": 17.3005,
+        "verify_s": 1.9939,
+        "cycle_total_s": 19.7473
+      }
+    },
+    {
+      "cycle": 3,
+      "item_label": "pen",
+      "target_box": "white_box",
+      "pick_xy_m": [
+        -0.2202,
+        0.2018
+      ],
+      "drop_xy_m": [
+        -0.1522,
+        0.4741
+      ],
+      "gripper_telemetry": {
+        "pre_pick_hold": {
+          "position_mm": 79.92,
+          "force_n": -1.29,
+          "target_mm": 80.0,
+          "cmd_mm": 80.0
+        },
+        "grasp_hold": {
+          "position_mm": 13.31,
+          "force_n": 25.32,
+          "target_mm": 3.2,
+          "cmd_mm": 10.09
+        },
+        "lift": {
+          "position_mm": 7.26,
+          "force_n": 41.98,
+          "target_mm": 3.2,
+          "cmd_mm": 3.76
+        },
+        "release_hold": {
+          "position_mm": 57.59,
+          "force_n": -1.49,
+          "target_mm": 80.0,
+          "cmd_mm": 59.18
+        }
+      },
+      "removed_from_pick_spot": true,
+      "items_remaining_after": 0,
+      "execution_result": {
+        "status": "done",
+        "stage": "full",
+        "item": "pen",
+        "grip_norm": 0.04,
+        "drop_target_xy": [
+          -0.1522028384100979,
+          0.47412501423882747
+        ],
+        "skip_unfold_entry": false,
+        "skip_unfold_exit": false,
+        "steps": 776,
+        "avg_step_ms": 20.03
+      },
+      "artifacts": {
+        "before": "outputs/sorting/20261130_102300/sort_20261130_102300_c03_before.png",
+        "after": "outputs/sorting/20261130_102300/sort_20261130_102300_c03_after.png"
+      },
+      "timing_s": {
+        "capture_s": 0.0,
+        "sam3_wall_s": 0.0,
+        "rgbd_localize_s": 0.0,
+        "ik_plan_s": 0.3076,
+        "motion_s": 15.5424,
+        "verify_s": 1.9943,
+        "cycle_total_s": 17.8667
+      }
+    }
+  ]
+}

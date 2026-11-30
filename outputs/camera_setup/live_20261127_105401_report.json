@@ -1,0 +1,96 @@
+{
+  "checked_at": "2026-11-27 10:54:01",
+  "requested_profile": "1280x720@30 color+depth",
+  "device": {
+    "name": "RealSense D405",
+    "serial": "352122273814",
+    "firmware": "5.15.1.55",
+    "usb_type": "3.2",
+    "physical_port": "/sys/devices/pci0000:00/0000:00:14.0/usb2/2-2/2-2:1.0/video4linux/video0",
+    "product_line": "D400"
+  },
+  "streams": {
+    "color": {
+      "width": 1280,
+      "height": 720,
+      "fps": 30,
+      "format": "format.rgb8",
+      "intrinsics_fx_fy_cx_cy": [
+        656.546,
+        654.924,
+        628.778,
+        361.038
+      ],
+      "distortion_model": "inverse_brown_conrady",
+      "dist_coeffs": [
+        -0.050249,
+        0.0602,
+        -0.00035,
+        -0.000129,
+        -0.020689
+      ]
+    },
+    "depth": {
+      "width": 1280,
+      "height": 720,
+      "fps": 30,
+      "format": "format.z16",
+      "depth_scale_m": 9.999999747378752e-05,
+      "stereo_baseline_mm": 18.11707878112793,
+      "intrinsics_fx_fy_cx_cy": [
+        652.81,
+        652.81,
+        632.133,
+        359.702
+      ]
+    }
+  },
+  "sensor_options": {
+    "Stereo Module": {
+      "exposure": 33000.0,
+      "gain": 16.0,
+      "auto_exposure": 1.0,
+      "white_balance": 4600.0,
+      "auto_white_balance": 1.0,
+      "brightness": 0.0,
+      "contrast": 50.0,
+      "gamma": 300.0,
+      "hue": 0.0,
+      "saturation": 64.0,
+      "sharpness": 50.0,
+      "backlight_compensation": 0.0,
+      "power_line_frequency": 3.0,
+      "frames_queue_size": 16.0,
+      "visual_preset": 0.0
+    }
+  },
+  "live_measurement": {
+    "frames": 89,
+    "elapsed_s": 3.001,
+    "measured_fps": 29.65,
+    "mean_frame_interval_ms": 33.71,
+    "frame_interval_jitter_ms": 3.53,
+    "dropped_frames": 1,
+    "temporal_depth_noise": {
+      "scene_pixels": 88923,
+      "temporal_std_median_mm": 2.38,
+      "temporal_std_p90_mm": 15.639
+    },
+    "depth_stats": {
+      "valid_pct": 23.55,
+      "p10_p50_p90_m": [
+        0.0964,
+        0.3146,
+        1.7685
+      ],
+      "center_roi_median_m": 1.6455
+    }
+  },
+  "status": "ok",
+  "images": {
+    "rgb": "/home/hzh/Code/yam_conveyor_sorting/outputs/camera_setup/live_20261127_105401_rgb.png",
+    "depth": "/home/hzh/Code/yam_conveyor_sorting/outputs/camera_setup/live_20261127_105401_depth.png",
+    "sheet": "/home/hzh/Code/yam_conveyor_sorting/outputs/camera_setup/live_20261127_105401_sheet.png"
+  },
+  "report_json": "/home/hzh/Code/yam_conveyor_sorting/outputs/camera_setup/live_20261127_105401_report.json"
+}

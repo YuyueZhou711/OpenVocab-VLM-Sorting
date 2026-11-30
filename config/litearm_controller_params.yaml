@@ -1,0 +1,111 @@
+# ==============================================================================
+# LiteArm Cookie-Sorting Workstation Controller Parameters
+# ==============================================================================
+# Developers can ask Hydrogen (in natural language) to inspect or adjust any
+# parameter below and re-verify via `conda activate phyagentos`:
+#   .venv/bin/python -m conveyor_sorting.cli.eval_litearm
+# ==============================================================================
+
+robot:
+  prefix: "litearm_"
+  eef_site: "litearm_grasp_tcp"
+  # Top-down grasp orientation: tool +X points along world -Z, +Y is jaw axis.
+  # Effective jaw closing yaw = wrap_half_pi(cookie_yaw) + jaw_yaw_offset_rad.
+  topdown_pitch_deg: 90.0
+  jaw_yaw_offset_rad: 0.0
+  # Joint-space park pose over table/boxes clear of overhead belt view
+  park_xyz_m: [0.185, -0.025, 0.195]
+
+grasp:
+  # Single-finger gripper openings (range 0.0 .. 0.0425 m; total gap ≈ 2 * opening)
+  finger_open_m: 0.0425
+  # Commanded closing target during squeeze (smaller -> firmer pinch on 6.6 cm cookie)
+  grasp_opening_m: 0.015
+  # Gripper actuator force limit in Newtons (MuJoCo actuator_forcerange: [-max, +max], nominal 28.0 N)
+  # Lower this if cookies are fragile/over-crushed; raise if cookies slip during fast lift/transit.
+  grasp_force_limit_n: 20.0
+  # Per-finger encoder threshold below which grasp is considered empty-pinch (cookie missed)
+  min_held_opening_m: 0.022
+  # Max held opening above which gripper didn't close enough or slipped
+  max_held_opening_m: 0.039
+  # Grasp closure & release timing (seconds)
+  close_duration_s: 0.24
+  close_settle_s: 0.04
+  release_duration_s: 0.14
+  release_settle_s: 0.12
+
+heights:
+  # TCP Z height above conveyor surface (belt top = 0.068 m, cookie top ≈ 0.096 m)
+  # Wait: at tcp_z=0.116 m, finger pad bottom sits at z=0.070 m (2 mm belt clearance).
+  pick_tcp_z_m: 0.116
+  hover_tcp_z_m: 0.172
+  lift_tcp_z_m: 0.195
+  # Box drop TCP Z heights (layer 1: slots 0..1; layer 2: slots 2..3 inside 0.048 m wall box)
+  box_drop_tcp_z_m: 0.107
+  box_drop_stack_tcp_z_m: 0.132
+
+sorting:
+  # Mapping from perceived cookie class ("orange" | "brown") to target box ("box_orange" | "box_brown")
+  class_to_box:
+    orange: "box_orange"
+    brown: "box_brown"
+  # Selection order among reachable cookies on belt:
+  #   "most_downstream" | "upstream_first" | "orange_first" | "brown_first"
+  selection_policy: "most_downstream"
+  # Max cookies allowed per box before skipping/redirecting (safety cap)
+  max_per_box: 10
+  # Placement XY offsets (dx, dy) relative to box center to pack up to 5 cookies cleanly (2 layer-1 + 2 layer-2 + 1 center)
+  box_slot_offsets_m:
+    - [0.0, 0.036]
+    - [0.0, -0.036]
+    - [0.0, 0.032]
+    - [0.0, -0.032]
+    - [0.0, 0.0]
+
+motion:
+  # Intercept window along belt Y (m) in world frame (LiteArm reachable with top-down IK in [-0.22, 0.30])
+  intercept_min_y_m: -0.18
+  intercept_max_y_m: 0.28
+  # Wait in park while nearest cookie is still upstream of wait_trigger_y_m
+  wait_trigger_y_m: 0.22
+  # Clamp jaw yaw to avoid awkward wrist twists (radians)
+  max_jaw_yaw_rad: 0.45
+  # Phase durations (seconds)
+  t_approach_s: 0.42
+  t_descend_s: 0.28
+  t_lift_s: 0.24
+  t_transit_s: 0.44
+  t_lower_s: 0.24
+  t_retreat_s: 0.24
+  t_return_park_s: 0.32
+  # Dynamic belt-tracking lead times (seconds) for servo phase lag
+  descend_lead_s: 0.040
+  close_lead_s: 0.025
+  ik_update_stride_steps: 5
+  # Final physical verification settle time after arm returns to park
+  final_settle_s: 1.0
+
+perception:
+  camera_name: "overhead_camera"
+  width: 960
+  height: 720
+  period_s: 0.10
+  robot_mask_pad_m: 0.030
+  belt_x_margin_m: 0.075
+  belt_y_margin_m: 0.030
+  min_area_px: 650.0
+  # Orange vs brown color classifier thresholds in RGB
+  orange_min_r: 145
+  orange_min_rb_diff: 55
+  orange_min_rg_diff: 25
+  orange_min_frac: 0.08
+  orange_vs_brown_ratio: 0.65
+  brown_max_r: 100
+  brown_max_b: 85
+  # Tracker association & pruning
+  match_dist_m: 0.065
+  min_track_hits: 2
+  full_blob_min_area_px: 1650.0
+  prune_min_y_m: -0.38
+  initial_observe_s: 0.35
+  idle_exit_s: 1.8

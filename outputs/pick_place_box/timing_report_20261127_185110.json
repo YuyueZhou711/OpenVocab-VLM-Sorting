@@ -1,0 +1,100 @@
+{
+  "session_tag": "20261127_185110",
+  "mode": "real",
+  "stage": "full",
+  "loop": false,
+  "fast_observe_chaining": false,
+  "sam3_url": "http://192.168.55.1:8765",
+  "require_sam3": true,
+  "grip_max_lead_mm": 3.5,
+  "max_joint_speed_rad_s": 0.65,
+  "gemini_runtime_intervention_s": 0.0,
+  "hardware_init_s": 1.2312,
+  "final_return_s": 0.0,
+  "session_total_s": 28.1604,
+  "items_placed": 1,
+  "items_remaining": 0,
+  "session_error": "",
+  "cycles": [
+    {
+      "cycle": 1,
+      "item_label": "orange plastic cup",
+      "pick_xy_m": [
+        -0.1668,
+        0.2402
+      ],
+      "drop_xy_m": [
+        -0.3292,
+        0.3913
+      ],
+      "perception_backend": "sam3",
+      "reused_prev_verify_scan": false,
+      "sam3_server_timing_ms": {
+        "encode_image": 42.91,
+        "grounding": 647.76,
+        "total": 792.51
+      },
+      "sam3_error": "",
+      "gripper_telemetry": {
+        "pre_pick_hold": {
+          "position_mm": 80.06,
+          "force_n": 0.37,
+          "target_mm": 80.0,
+          "cmd_mm": 80.0
+        },
+        "grasp_hold": {
+          "position_mm": 43.63,
+          "force_n": 41.39,
+          "target_mm": 10.62,
+          "cmd_mm": 40.16
+        },
+        "lift": {
+          "position_mm": 43.49,
+          "force_n": 42.27,
+          "target_mm": 10.62,
+          "cmd_mm": 39.99
+        },
+        "release_hold": {
+          "position_mm": 77.99,
+          "force_n": -1.0,
+          "target_mm": 80.0,
+          "cmd_mm": 79.56
+        }
+      },
+      "removed_from_pick_spot": true,
+      "items_remaining_after": 0,
+      "box_interior_rgb_delta": 19.73,
+      "execution_result": {
+        "status": "done",
+        "stage": "full",
+        "item": "orange plastic cup",
+        "grip_norm": 0.13276198670429287,
+        "drop_target_xy": [
+          -0.32924658048265903,
+          0.39127398671065894
+        ],
+        "skip_unfold_entry": false,
+        "skip_unfold_exit": false,
+        "steps": 1109,
+        "avg_step_ms": 20.02
+      },
+      "artifacts": {
+        "before": "outputs/pick_place_box/cycle_20261127_185110_01_before.png",
+        "after": "outputs/pick_place_box/rollout_20261127_185110_c01_after.png",
+        "sheet": "outputs/pick_place_box/rollout_20261127_185110_c01_sheet.png",
+        "video": "outputs/pick_place_box/rollout_20261127_185110_c01.mp4"
+      },
+      "timing_s": {
+        "gemini_thinking_s": 0.0,
+        "capture_s": 0.3567,
+        "sam3_wall_s": 0.8418,
+        "rgbd_localize_s": 0.1678,
+        "ik_plan_s": 0.4022,
+        "motion_s": 22.2285,
+        "verify_s": 1.5273,
+        "cycle_total_s": 25.5542,
+        "artifact_save_s": 1.2161
+      }
+    }
+  ]
+}

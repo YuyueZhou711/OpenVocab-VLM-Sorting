@@ -1,0 +1,156 @@
+{
+  "session_tag": "20261130_112144",
+  "rules": [
+    "marker pen,pen,ballpoint pen,pencil -> white_box:white box,white container,white tray",
+    "orange plastic cup,plastic cup,cup,bottle,drink bottle,plastic bottle,can -> brown_box:cardboard box,brown cardboard box"
+  ],
+  "grip_max_lead_mm": 3.5,
+  "gemini_runtime_intervention_s": 0.0,
+  "hardware_init_s": 0.956,
+  "final_return_s": 1.6633,
+  "session_total_s": 46.8069,
+  "items_sorted": 2,
+  "items_remaining": 0,
+  "session_error": "",
+  "video_mp4": null,
+  "video_h264_mp4": "outputs/sorting/20261130_112144/sorting_20261130_112144_full_h264.mp4",
+  "sheet_png": "outputs/sorting/20261130_112144/sorting_20261130_112144_full_sheet.png",
+  "cycles": [
+    {
+      "cycle": 1,
+      "item_label": "pen",
+      "target_box": "white_box",
+      "pick_xy_m": [
+        -0.1543,
+        0.2574
+      ],
+      "drop_xy_m": [
+        -0.3792,
+        0.3544
+      ],
+      "gripper_telemetry": {
+        "pre_pick_hold": {
+          "position_mm": 79.92,
+          "force_n": -1.29,
+          "target_mm": 80.0,
+          "cmd_mm": 80.0
+        },
+        "grasp_hold": {
+          "position_mm": 13.2,
+          "force_n": 23.57,
+          "target_mm": 0.0,
+          "cmd_mm": 10.12
+        },
+        "lift": {
+          "position_mm": 6.84,
+          "force_n": 42.03,
+          "target_mm": 0.0,
+          "cmd_mm": 3.34
+        },
+        "release_hold": {
+          "position_mm": 54.03,
+          "force_n": -1.59,
+          "target_mm": 80.0,
+          "cmd_mm": 56.17
+        }
+      },
+      "removed_from_pick_spot": true,
+      "items_remaining_after": 1,
+      "execution_result": {
+        "status": "done",
+        "stage": "full",
+        "item": "pen",
+        "grip_norm": 0.0,
+        "drop_target_xy": [
+          -0.3791578952857696,
+          0.35443924232951435
+        ],
+        "skip_unfold_entry": false,
+        "skip_unfold_exit": false,
+        "steps": 829,
+        "avg_step_ms": 20.02
+      },
+      "artifacts": {
+        "before": "outputs/sorting/20261130_112144/sort_20261130_112144_c01_before.png",
+        "after": "outputs/sorting/20261130_112144/sort_20261130_112144_c01_after.png"
+      },
+      "timing_s": {
+        "capture_s": 0.3211,
+        "sam3_wall_s": 1.6766,
+        "rgbd_localize_s": 0.1606,
+        "ik_plan_s": 0.2714,
+        "motion_s": 16.6915,
+        "verify_s": 2.2568,
+        "cycle_total_s": 21.4024
+      }
+    },
+    {
+      "cycle": 2,
+      "item_label": "pen",
+      "target_box": "white_box",
+      "pick_xy_m": [
+        -0.0226,
+        0.3205
+      ],
+      "drop_xy_m": [
+        -0.3835,
+        0.3534
+      ],
+      "gripper_telemetry": {
+        "pre_pick_hold": {
+          "position_mm": 79.95,
+          "force_n": -1.2,
+          "target_mm": 80.0,
+          "cmd_mm": 80.0
+        },
+        "grasp_hold": {
+          "position_mm": 11.88,
+          "force_n": 11.4,
+          "target_mm": 0.0,
+          "cmd_mm": 9.44
+        },
+        "lift": {
+          "position_mm": 3.36,
+          "force_n": 40.51,
+          "target_mm": 0.0,
+          "cmd_mm": 0.0
+        },
+        "release_hold": {
+          "position_mm": 54.45,
+          "force_n": -1.78,
+          "target_mm": 80.0,
+          "cmd_mm": 56.07
+        }
+      },
+      "removed_from_pick_spot": true,
+      "items_remaining_after": 0,
+      "execution_result": {
+        "status": "done",
+        "stage": "full",
+        "item": "pen",
+        "grip_norm": 0.0,
+        "drop_target_xy": [
+          -0.3835306856319064,
+          0.35344689407820357
+        ],
+        "skip_unfold_entry": false,
+        "skip_unfold_exit": false,
+        "steps": 855,
+        "avg_step_ms": 20.03
+      },
+      "artifacts": {
+        "before": "outputs/sorting/20261130_112144/sort_20261130_112144_c02_before.png",
+        "after": "outputs/sorting/20261130_112144/sort_20261130_112144_c02_after.png"
+      },
+      "timing_s": {
+        "capture_s": 0.0,
+        "sam3_wall_s": 0.0,
+        "rgbd_localize_s": 0.0,
+        "ik_plan_s": 0.2475,
+        "motion_s": 17.1219,
+        "verify_s": 2.1602,
+        "cycle_total_s": 19.5513
+      }
+    }
+  ]
+}

@@ -1,0 +1,1234 @@
+"""Unprivileged RGB-D perception and SE(3) pick-and-place-in-box controller for LiteArm + D405."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import time
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
+
+import cv2
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from litearm_sim2real.config_cal import CalibrationBundle, CameraCalibration, load_calibration_bundle
+from litearm_sim2real.constants import (
+    ARM_JOINTS,
+    CONTROL_PERIOD_S,
+    D405_CONFIG_DIR,
+    GOAL_POSITION_KEYS,
+    GRIPPER_JOINT,
+    JOINT_POSITION_KEYS,
+    OVERHEAD_CAM,
+    OVERHEAD_CAM_DEPTH,
+    PAD_TCP_OFFSET_Z_M,
+    TIP_TCP_OFFSET_Z_M,
+)
+from litearm_sim2real.safety import LiteArmSafetyAndIk
+
+if TYPE_CHECKING:
+    from conveyor_sorting.perception.sam3_client import SAM3RemoteClient
+
+
+@dataclass(frozen=True)
+class DetectedItem:
+    """3D localized graspable target item in LiteArm base frame."""
+
+    center_base: np.ndarray  # [x, y, z_table]
+    table_z_m: float
+    top_z_m: float
+    height_m: float
+    width_minor_m: float
+    width_major_m: float
+    grasp_yaw_rad: float  # jaw opening axis angle in base XY (perpendicular to major axis)
+    centroid_uv: tuple[float, float]
+    area_px: int
+    label: str
+    score: float
+    target_box_key: str = ""
+
+
+@dataclass(frozen=True)
+class DetectedBox:
+    """3D localized open drop box in LiteArm base frame."""
+
+    center_base: np.ndarray  # [x, y, z_table]
+    rim_z_m: float
+    span_xy_m: tuple[float, float]
+    centroid_uv: tuple[float, float]
+    score: float
+    label: str = "box"
+
+
+@dataclass(frozen=True)
+class PerceptionStats:
+    """Per-frame perception timing and backend provenance."""
+
+    backend: str  # "sam3", "local_rgbd", or "local_rgbd_fallback"
+    sam3_wall_s: float = 0.0
+    sam3_server_timing_ms: dict[str, float] = field(default_factory=dict)
+    sam3_detections_raw: int = 0
+    sam3_error: str = ""
+    rgbd_localize_s: float = 0.0
+    total_s: float = 0.0
+
+
+# Camera-bracket-safe observation pose for multi-item `--loop` clearing:
+# - Stays on the same safe front-left side as folded `q_start` (j1=+0.28) so the upper
+#   arm NEVER swings backward into the overhead D405 camera pole behind the robot base
+# - >= 0.20 rad margin from every LiteArm joint bound (eliminates folded rest-stop sag)
+OBSERVE_POSE_Q = np.array([0.28, -1.52, 0.16, -2.85, 0.15, -0.26, 0.0], dtype=np.float64)
+
+
+@dataclass(frozen=True)
+class PickPlacePlan:
+    """Collision-checked 7-DoF trajectory from start -> pick -> lift -> drop -> post_place."""
+
+    item: DetectedItem
+    box: DetectedBox
+    grip_norm_closed: float
+    q_start: np.ndarray
+    q_unfold: np.ndarray
+    q_pre_pick: np.ndarray
+    q_pick: np.ndarray
+    q_lift: np.ndarray
+    q_above_box: np.ndarray
+    q_drop: np.ndarray
+    drop_target_xy: tuple[float, float]
+    q_post_place: np.ndarray = field(default_factory=lambda: OBSERVE_POSE_Q.copy())
+    skip_unfold_entry: bool = False
+    skip_unfold_exit: bool = False
+
+
+def _smoothstep_cos(u: float) -> float:
+    u = float(np.clip(u, 0.0, 1.0))
+    return 0.5 * (1.0 - float(np.cos(np.pi * u)))
+
+
+def _make_tilted_down_rot(
+    pos_xy: tuple[float, float],
+    *,
+    tilt_rad: float = 0.0,
+    jaw_yaw_rad: float = 0.0,
+) -> np.ndarray:
+    """Builds `R_base_pad_tcp` pointing down (+Z_tcp ~ -Z_base) with jaw opening along `jaw_yaw_rad`."""
+    phi = float(np.arctan2(pos_xy[1], pos_xy[0]))
+    z_ax = np.array(
+        [
+            np.sin(tilt_rad) * np.cos(phi),
+            np.sin(tilt_rad) * np.sin(phi),
+            -np.cos(tilt_rad),
+        ],
+        dtype=np.float64,
+    )
+    z_ax /= np.linalg.norm(z_ax)
+    # In pad_tcp frame, +Y is the jaw-opening axis (REAL_GRIPPER_FLANGE_YAW_RAD = pi/2).
+    des_y = np.array([np.cos(jaw_yaw_rad), np.sin(jaw_yaw_rad), 0.0], dtype=np.float64)
+    x_ax = np.cross(des_y, z_ax)
+    if float(np.linalg.norm(x_ax)) < 1e-4:
+        x_ax = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        x_ax -= np.dot(x_ax, z_ax) * z_ax
+    x_ax /= np.linalg.norm(x_ax)
+    y_ax = np.cross(z_ax, x_ax)
+    return np.column_stack([x_ax, y_ax, z_ax])
+
+
+def _estimate_workspace_table_z(pts_roi: np.ndarray, fallback_z: float) -> float:
+    """Estimates dominant support surface Z (cardboard mat / tabletop) from lower height band."""
+    if len(pts_roi) < 200:
+        return float(fallback_z)
+    zs = pts_roi[:, 2]
+    p15, p65 = np.percentile(zs, [15, 65])
+    band = zs[(zs >= p15 - 0.015) & (zs <= p65 + 0.015)]
+    if band.size < 100:
+        return float(np.median(zs))
+    return float(np.median(band))
+
+
+def detect_items_and_box_rgbd_with_stats(
+    rgb: np.ndarray,
+    depth_m: np.ndarray,
+    cal: CameraCalibration,
+    *,
+    sam3_client: SAM3RemoteClient | None = None,
+    require_sam3: bool = False,
+    item_prompts: Sequence[str] = ("orange cup", "cup", "bottle", "snack", "small object"),
+    box_prompts: Sequence[str] = ("cardboard box", "open box"),
+    safety: LiteArmSafetyAndIk | None = None,
+    q_arm: Sequence[float] | None = None,
+    gripper_norm: float = 1.0,
+    nominal_table_z_m: float = 0.115,
+    roi_base_xy: tuple[float, float, float, float] = (-0.45, 0.10, 0.08, 0.55),
+    min_item_height_m: float = 0.015,
+    max_item_height_m: float = 0.255,
+) -> tuple[list[DetectedItem], DetectedBox | None, PerceptionStats]:
+    """Detects graspable item(s) and the open drop box with detailed SAM 3 / RGB-D timing."""
+    t_total0 = time.perf_counter()
+    h, w = depth_m.shape
+    robot_mask = None
+    if safety is not None and q_arm is not None:
+        robot_mask = safety.build_robot_mask(
+            q_arm, gripper_norm, cal.k_mat, cal.base_to_pixel, w, h, radius_pad_m=0.024
+        )
+
+    u_grid, v_grid = np.meshgrid(np.arange(w, dtype=np.float64), np.arange(h, dtype=np.float64))
+    valid = np.isfinite(depth_m) & (depth_m >= 0.20) & (depth_m <= 1.25)
+    if robot_mask is not None:
+        valid &= ~robot_mask
+
+    pts = np.zeros((h, w, 3), dtype=np.float64)
+    pts[valid] = cal.pixel_depth_to_base(u_grid[valid], v_grid[valid], depth_m[valid])
+
+    x_lo, x_hi, y_lo, y_hi = roi_base_xy
+    in_roi = (
+        valid
+        & (pts[..., 0] >= x_lo)
+        & (pts[..., 0] <= x_hi)
+        & (pts[..., 1] >= y_lo)
+        & (pts[..., 1] <= y_hi)
+    )
+    if int(np.count_nonzero(in_roi)) < 500:
+        dt = time.perf_counter() - t_total0
+        return [], None, PerceptionStats(backend="local_rgbd", rgbd_localize_s=dt, total_s=dt)
+
+    z_table = _estimate_workspace_table_z(pts[in_roi], nominal_table_z_m)
+    height_map = pts[..., 2] - z_table
+
+    items: list[DetectedItem] = []
+    box: DetectedBox | None = None
+
+    sam3_item_masks: list[tuple[np.ndarray, str, float]] = []
+    sam3_box_masks: list[tuple[np.ndarray, float]] = []
+    sam3_wall_s = 0.0
+    sam3_server_timing_ms: dict[str, float] = {}
+    sam3_raw_count = 0
+    sam3_error = ""
+    backend = "local_rgbd"
+
+    if sam3_client is not None:
+        t_s0 = time.perf_counter()
+        try:
+            resp = sam3_client.segment(
+                rgb,
+                prompts=list(item_prompts) + list(box_prompts),
+                score_threshold=0.25,
+                deduplicate_iou=0.45,
+                min_area_px=250,
+                return_masks=True,
+            )
+            sam3_wall_s = time.perf_counter() - t_s0
+            sam3_server_timing_ms = dict(resp.timing_ms)
+            sam3_raw_count = len(resp.detections)
+            backend = "sam3"
+            box_set = {p.lower() for p in box_prompts}
+            for det in resp.detections:
+                if det.mask is None:
+                    continue
+                m = det.mask.copy()
+                if robot_mask is not None:
+                    m &= ~robot_mask
+                if det.prompt.lower() in box_set:
+                    sam3_box_masks.append((m, float(det.score)))
+                else:
+                    sam3_item_masks.append((m, det.prompt, float(det.score)))
+        except Exception as exc:  # noqa: BLE001
+            sam3_wall_s = time.perf_counter() - t_s0
+            sam3_error = str(exc)
+            if require_sam3:
+                raise RuntimeError(f"SAM 3 segmentation failed (--require-sam3): {exc}") from exc
+            backend = "local_rgbd_fallback"
+            sam3_item_masks.clear()
+            sam3_box_masks.clear()
+
+    # 1. Detect open drop box (large tall rectangular structure, span >= 0.12 m, rim > 0.06 m)
+    box_mask_2d: np.ndarray | None = None
+    if sam3_box_masks:
+        for bmask, bscore in sorted(sam3_box_masks, key=lambda x: -x[1]):
+            bm = bmask & in_roi & (height_map >= 0.060) & (height_map <= 0.25)
+            if int(np.count_nonzero(bm)) < 1500:
+                continue
+            b_pts = pts[bm]
+            sx = float(np.percentile(b_pts[:, 0], 95) - np.percentile(b_pts[:, 0], 5))
+            sy = float(np.percentile(b_pts[:, 1], 95) - np.percentile(b_pts[:, 1], 5))
+            if min(sx, sy) >= 0.11 and max(sx, sy) <= 0.40:
+                x_mid = 0.5 * (float(np.percentile(b_pts[:, 0], 5)) + float(np.percentile(b_pts[:, 0], 95)))
+                y_mid = 0.5 * (float(np.percentile(b_pts[:, 1], 5)) + float(np.percentile(b_pts[:, 1], 95)))
+                uv_c = cal.base_to_pixel(np.array([x_mid, y_mid, z_table]))
+                box_mask_2d = bmask.copy()
+                box = DetectedBox(
+                    center_base=np.array([x_mid, y_mid, z_table], dtype=np.float64),
+                    rim_z_m=float(np.percentile(b_pts[:, 2], 92)),
+                    span_xy_m=(sx, sy),
+                    centroid_uv=(float(uv_c[0]), float(uv_c[1])),
+                    score=bscore,
+                )
+                break
+
+    if box is None:
+        # Geometric RGB-D box detector: cardboard/wall rim > 7.5 cm above mat
+        box_fg = in_roi & (height_map >= 0.075) & (height_map <= 0.25)
+        box_u8 = (box_fg.astype(np.uint8)) * 255
+        box_u8 = cv2.morphologyEx(box_u8, cv2.MORPH_CLOSE, np.ones((11, 11), dtype=np.uint8))
+        n_b, b_lbl, b_stats, _ = cv2.connectedComponentsWithStats(box_u8)
+        best_area = 0
+        for idx in range(1, n_b):
+            area = int(b_stats[idx, cv2.CC_STAT_AREA])
+            if area < 2500:
+                continue
+            comp = b_lbl == idx
+            c_pts = pts[comp]
+            sx = float(np.percentile(c_pts[:, 0], 95) - np.percentile(c_pts[:, 0], 5))
+            sy = float(np.percentile(c_pts[:, 1], 95) - np.percentile(c_pts[:, 1], 5))
+            if max(sx, sy) < 0.14:
+                continue
+            if area > best_area:
+                best_area = area
+                x_mid = 0.5 * (float(np.percentile(c_pts[:, 0], 5)) + float(np.percentile(c_pts[:, 0], 95)))
+                y_mid = 0.5 * (float(np.percentile(c_pts[:, 1], 5)) + float(np.percentile(c_pts[:, 1], 95)))
+                uv_c = cal.base_to_pixel(np.array([x_mid, y_mid, z_table]))
+                box_mask_2d = comp.copy()
+                box = DetectedBox(
+                    center_base=np.array([x_mid, y_mid, z_table], dtype=np.float64),
+                    rim_z_m=float(np.percentile(c_pts[:, 2], 90)),
+                    span_xy_m=(sx, sy),
+                    centroid_uv=(float(uv_c[0]), float(uv_c[1])),
+                    score=0.8,
+                )
+
+    def _measure_item(mask: np.ndarray, label: str, score: float) -> DetectedItem | None:
+        m = mask & in_roi & (height_map >= min_item_height_m) & (height_map <= max_item_height_m)
+        area = int(np.count_nonzero(m))
+        if area < 250 or area > 40000:
+            return None
+        i_pts = pts[m]
+        i_h = i_pts[:, 2] - z_table
+        h95 = float(np.percentile(i_h, 95))
+        if h95 < min_item_height_m or h95 > max_item_height_m:
+            return None
+
+        top_pts = i_pts[i_h >= 0.50 * h95]
+        if len(top_pts) < 40:
+            top_pts = i_pts
+
+        # Exclude items whose footprint overlaps the drop box interior or outer walls/flaps
+        cx = float(np.median(top_pts[:, 0]))
+        cy = float(np.median(top_pts[:, 1]))
+        if box is not None:
+            bx, by = float(box.center_base[0]), float(box.center_base[1])
+            half_x = 0.55 * box.span_xy_m[0] + (0.045 if label == "object" else 0.010)
+            half_y = 0.55 * box.span_xy_m[1] + (0.045 if label == "object" else 0.010)
+            if abs(cx - bx) < half_x and abs(cy - by) < half_y:
+                return None
+
+        # PCA in base XY to determine narrow width & optimal grasp yaw
+        xy = top_pts[:, :2]
+        mean_xy = np.mean(xy, axis=0)
+        _, _, vt = np.linalg.svd(xy - mean_xy, full_matrices=False)
+        proj = (xy - mean_xy) @ vt.T
+        span0 = float(np.percentile(proj[:, 0], 96) - np.percentile(proj[:, 0], 4))
+        span1 = float(np.percentile(proj[:, 1], 96) - np.percentile(proj[:, 1], 4))
+        minor_w = min(span0, span1)
+        major_w = max(span0, span1)
+        if minor_w < 0.015 or minor_w > 0.085 or major_w > 0.18:
+            return None
+        minor_axis = vt[1] if span0 >= span1 else vt[0]
+        jaw_yaw = float(np.arctan2(minor_axis[1], minor_axis[0]))
+
+        ys, xs = np.where(m)
+        u_c, v_c = float(np.mean(xs)), float(np.mean(ys))
+        ray_pt = cal.ray_plane_to_base(u_c, v_c, z_table + 0.70 * h95)
+        cx = 0.55 * float(ray_pt[0]) + 0.45 * cx
+        cy = 0.55 * float(ray_pt[1]) + 0.45 * cy
+
+        return DetectedItem(
+            center_base=np.array([cx, cy, z_table], dtype=np.float64),
+            table_z_m=z_table,
+            top_z_m=z_table + h95,
+            height_m=h95,
+            width_minor_m=minor_w,
+            width_major_m=major_w,
+            grasp_yaw_rad=jaw_yaw,
+            centroid_uv=(u_c, v_c),
+            area_px=area,
+            label=label,
+            score=score,
+        )
+
+    # 2. Measure items from SAM 3 (or local RGB-D elevation blobs when SAM 3 is not required)
+    if sam3_item_masks:
+        for imask, ilabel, iscore in sam3_item_masks:
+            cand = _measure_item(imask, ilabel, iscore)
+            if cand is not None:
+                items.append(cand)
+
+    if not items and not (require_sam3 and backend == "sam3"):
+        fg = in_roi & (height_map >= min_item_height_m) & (height_map <= max_item_height_m)
+        if box_mask_2d is not None:
+            box_excl = cv2.dilate(
+                box_mask_2d.astype(np.uint8), np.ones((25, 25), dtype=np.uint8), iterations=1
+            ) > 0
+            fg &= ~box_excl
+        fg_u8 = (fg.astype(np.uint8)) * 255
+        fg_u8 = cv2.morphologyEx(fg_u8, cv2.MORPH_OPEN, np.ones((5, 5), dtype=np.uint8))
+        fg_u8 = cv2.morphologyEx(fg_u8, cv2.MORPH_CLOSE, np.ones((5, 5), dtype=np.uint8))
+        n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(fg_u8)
+        for idx in range(1, n_lbl):
+            area = int(stats[idx, cv2.CC_STAT_AREA])
+            if area < 300 or area > 35000:
+                continue
+            cand = _measure_item(labels == idx, "object", min(1.0, area / 4000.0))
+            if cand is not None:
+                items.append(cand)
+
+    items.sort(key=lambda x: (-x.score, -x.area_px))
+    total_s = time.perf_counter() - t_total0
+    stats_out = PerceptionStats(
+        backend=backend,
+        sam3_wall_s=round(sam3_wall_s, 4),
+        sam3_server_timing_ms=sam3_server_timing_ms,
+        sam3_detections_raw=sam3_raw_count,
+        sam3_error=sam3_error,
+        rgbd_localize_s=round(max(0.0, total_s - sam3_wall_s), 4),
+        total_s=round(total_s, 4),
+    )
+    return items, box, stats_out
+
+
+def detect_items_and_boxes_rgbd_with_stats(
+    rgb: np.ndarray,
+    depth_m: np.ndarray,
+    cal: CameraCalibration,
+    *,
+    sam3_client: SAM3RemoteClient | None,
+    box_prompts_by_key: Mapping[str, Sequence[str]],
+    item_prompt_to_box: Mapping[str, str],
+    require_sam3: bool = True,
+    safety: LiteArmSafetyAndIk | None = None,
+    q_arm: Sequence[float] | None = None,
+    gripper_norm: float = 1.0,
+    nominal_table_z_m: float = 0.115,
+    roi_base_xy: tuple[float, float, float, float] = (-0.48, 0.12, 0.06, 0.58),
+    min_item_height_m: float = -0.005,
+    max_item_height_m: float = 0.22,
+) -> tuple[list[DetectedItem], dict[str, DetectedBox], PerceptionStats]:
+    """Multi-box semantic sorting perception: detects named drop boxes and routes items."""
+    t_total0 = time.perf_counter()
+    h, w = depth_m.shape
+    robot_mask = None
+    if safety is not None and q_arm is not None:
+        robot_mask = safety.build_robot_mask(
+            q_arm, gripper_norm, cal.k_mat, cal.base_to_pixel, w, h, radius_pad_m=0.024
+        )
+
+    u_grid, v_grid = np.meshgrid(np.arange(w, dtype=np.float64), np.arange(h, dtype=np.float64))
+    valid = np.isfinite(depth_m) & (depth_m >= 0.20) & (depth_m <= 1.25)
+    if robot_mask is not None:
+        valid &= ~robot_mask
+
+    pts = np.zeros((h, w, 3), dtype=np.float64)
+    pts[valid] = cal.pixel_depth_to_base(u_grid[valid], v_grid[valid], depth_m[valid])
+
+    x_lo, x_hi, y_lo, y_hi = roi_base_xy
+    in_roi = (
+        valid
+        & (pts[..., 0] >= x_lo)
+        & (pts[..., 0] <= x_hi)
+        & (pts[..., 1] >= y_lo)
+        & (pts[..., 1] <= y_hi)
+    )
+    if int(np.count_nonzero(in_roi)) < 500:
+        dt = time.perf_counter() - t_total0
+        return [], {}, PerceptionStats(backend="local_rgbd", rgbd_localize_s=dt, total_s=dt)
+
+    z_table = _estimate_workspace_table_z(pts[in_roi], nominal_table_z_m)
+    height_map = pts[..., 2] - z_table
+
+    # Build flat prompt list & reverse lookup tables
+    prompt_to_box_key: dict[str, str] = {}
+    all_prompts: list[str] = []
+    for p_str in item_prompt_to_box:
+        ps = p_str.strip()
+        if ps and ps not in all_prompts:
+            all_prompts.append(ps)
+    for bkey, bprompts in box_prompts_by_key.items():
+        for bp in bprompts:
+            bps = bp.strip()
+            if bps:
+                prompt_to_box_key[bps.lower()] = str(bkey)
+                if bps not in all_prompts:
+                    all_prompts.append(bps)
+
+    item_route_lc = {k.strip().lower(): v for k, v in item_prompt_to_box.items()}
+    sam3_box_masks: dict[str, list[tuple[np.ndarray, float]]] = {k: [] for k in box_prompts_by_key}
+    sam3_item_masks: list[tuple[np.ndarray, str, str, float]] = []
+    sam3_wall_s = 0.0
+    sam3_server_timing_ms: dict[str, float] = {}
+    sam3_raw_count = 0
+    sam3_error = ""
+    backend = "sam3"
+
+    if sam3_client is None:
+        raise RuntimeError("Multi-box semantic sorting requires a Thor SAM 3 client.")
+
+    t_s0 = time.perf_counter()
+    try:
+        resp = sam3_client.segment(
+            rgb,
+            prompts=all_prompts,
+            score_threshold=0.25,
+            deduplicate_iou=0.45,
+            min_area_px=200,
+            return_masks=True,
+        )
+        sam3_wall_s = time.perf_counter() - t_s0
+        sam3_server_timing_ms = dict(resp.timing_ms)
+        sam3_raw_count = len(resp.detections)
+        for det in resp.detections:
+            if det.mask is None:
+                continue
+            m = det.mask.copy()
+            if robot_mask is not None:
+                m &= ~robot_mask
+            plc = det.prompt.strip().lower()
+            if plc in prompt_to_box_key:
+                sam3_box_masks[prompt_to_box_key[plc]].append((m, float(det.score)))
+            elif plc in item_route_lc:
+                sam3_item_masks.append((m, det.prompt, item_route_lc[plc], float(det.score)))
+    except Exception as exc:  # noqa: BLE001
+        sam3_wall_s = time.perf_counter() - t_s0
+        sam3_error = str(exc)
+        if require_sam3:
+            raise RuntimeError(f"SAM 3 segmentation failed (--require-sam3): {exc}") from exc
+        backend = "local_rgbd_fallback"
+
+    # 1. Localize every requested named drop box (supports both ~5.5cm white tray/box and ~11cm cardboard box)
+    boxes: dict[str, DetectedBox] = {}
+    for bkey, cand_list in sam3_box_masks.items():
+        for bmask, bscore in sorted(cand_list, key=lambda x: -x[1]):
+            bm_full = bmask & in_roi
+            n_full = int(np.count_nonzero(bm_full))
+            if n_full < 2000:
+                continue
+            f_pts = pts[bm_full]
+            fx_span = float(np.percentile(f_pts[:, 0], 95) - np.percentile(f_pts[:, 0], 5))
+            fy_span = float(np.percentile(f_pts[:, 1], 95) - np.percentile(f_pts[:, 1], 5))
+            # Reject huge flat cardboard mats (> 0.34 m) or tiny noise (< 0.09 m)
+            if min(fx_span, fy_span) < 0.09 or max(fx_span, fy_span) > 0.34:
+                continue
+            bm = bm_full & (height_map >= 0.032) & (height_map <= 0.25)
+            n_elev = int(np.count_nonzero(bm))
+            # Real 3D raised box has substantial wall pixels (unlike a flat mat overlapping a cup)
+            if n_elev < 1500 or (n_elev / max(1, n_full)) < 0.15:
+                continue
+            b_pts = pts[bm]
+            sx = float(np.percentile(b_pts[:, 0], 95) - np.percentile(b_pts[:, 0], 5))
+            sy = float(np.percentile(b_pts[:, 1], 95) - np.percentile(b_pts[:, 1], 5))
+            if min(sx, sy) < 0.09 or max(sx, sy) > 0.34:
+                continue
+            rim_z = float(np.percentile(b_pts[:, 2], 92))
+            if (rim_z - z_table) < 0.040:
+                continue
+            x_mid = 0.5 * (float(np.percentile(f_pts[:, 0], 5)) + float(np.percentile(f_pts[:, 0], 95)))
+            y_mid = 0.5 * (float(np.percentile(f_pts[:, 1], 5)) + float(np.percentile(f_pts[:, 1], 95)))
+            uv_c = cal.base_to_pixel(np.array([x_mid, y_mid, z_table]))
+            boxes[bkey] = DetectedBox(
+                center_base=np.array([x_mid, y_mid, z_table], dtype=np.float64),
+                rim_z_m=rim_z,
+                span_xy_m=(fx_span, fy_span),
+                centroid_uv=(float(uv_c[0]), float(uv_c[1])),
+                score=bscore,
+                label=bkey,
+            )
+            break
+
+    # 2. Measure every SAM 3 item mask (including slim/transparent pens via ray-plane PCA!)
+    items: list[DetectedItem] = []
+    for imask, ilabel, target_bkey, iscore in sam3_item_masks:
+        m_valid = imask & in_roi
+        area_raw = int(np.count_nonzero(m_valid))
+        if area_raw < 200 or area_raw > 40000:
+            continue
+        i_pts_all = pts[m_valid]
+        i_h_all = i_pts_all[:, 2] - z_table
+        h95 = float(np.percentile(i_h_all, 95))
+        # Reject objects sitting off the raised platform (e.g. on the lower green desk, h95 < -5 mm)
+        if h95 < min_item_height_m or h95 > max_item_height_m:
+            continue
+        # For very slim / transparent pens where depth reads nearly flush with the mat,
+        # require high SAM 3 confidence (>= 0.45) and use nominal 1.0 cm barrel thickness.
+        if h95 < 0.008 and iscore < 0.45:
+            continue
+        eff_h = max(0.010, h95)
+
+        # For thin items (e.g. pen/marker eff_h < 3.2 cm), use full SAM 3 mask ray-projected onto
+        # z_table + 0.5*eff_h so PCA width/yaw is super clean and unaffected by D405 edge noise.
+        if eff_h < 0.032:
+            ys, xs = np.where(m_valid)
+            stride = max(1, len(xs) // 800)
+            xs_s = xs[::stride].astype(np.float64)
+            ys_s = ys[::stride].astype(np.float64)
+            z_plane = z_table + 0.50 * eff_h
+            xy_pts = np.array(
+                [cal.ray_plane_to_base(float(u), float(v), z_plane)[:2] for u, v in zip(xs_s, ys_s)],
+                dtype=np.float64,
+            )
+            cx = float(np.median(xy_pts[:, 0]))
+            cy = float(np.median(xy_pts[:, 1]))
+            u_c, v_c = float(np.mean(xs)), float(np.mean(ys))
+            area = area_raw
+            # Always reference the true cardboard tabletop plane z_table (never pixels inside
+            # an opaque marker mask, whose 15th percentile sits ~10 mm up on the barrel!).
+            local_z_tbl = z_table
+        else:
+            m_elev = m_valid & (height_map >= 0.008) & (height_map <= max_item_height_m)
+            area = int(np.count_nonzero(m_elev))
+            if area < 250:
+                continue
+            i_pts = pts[m_elev]
+            i_h = i_pts[:, 2] - z_table
+            top_pts = i_pts[i_h >= 0.45 * eff_h]
+            if len(top_pts) < 40:
+                top_pts = i_pts
+            xy_pts = top_pts[:, :2]
+            cx_d = float(np.median(xy_pts[:, 0]))
+            cy_d = float(np.median(xy_pts[:, 1]))
+            ys, xs = np.where(m_elev)
+            u_c, v_c = float(np.mean(xs)), float(np.mean(ys))
+            ray_pt = cal.ray_plane_to_base(u_c, v_c, z_table + 0.65 * eff_h)
+            cx = 0.55 * float(ray_pt[0]) + 0.45 * cx_d
+            cy = 0.55 * float(ray_pt[1]) + 0.45 * cy_d
+            local_z_tbl = z_table
+
+        # Exclude items already sitting inside ANY detected drop box
+        inside_any_box = False
+        for bx_obj in boxes.values():
+            bx, by = float(bx_obj.center_base[0]), float(bx_obj.center_base[1])
+            if abs(cx - bx) < 0.52 * bx_obj.span_xy_m[0] and abs(cy - by) < 0.52 * bx_obj.span_xy_m[1]:
+                inside_any_box = True
+                break
+        if inside_any_box:
+            continue
+
+        mean_xy = np.mean(xy_pts, axis=0)
+        _, _, vt = np.linalg.svd(xy_pts - mean_xy, full_matrices=False)
+        proj = (xy_pts - mean_xy) @ vt.T
+        span0 = float(np.percentile(proj[:, 0], 96) - np.percentile(proj[:, 0], 4))
+        span1 = float(np.percentile(proj[:, 1], 96) - np.percentile(proj[:, 1], 4))
+        minor_w = min(span0, span1)
+        major_w = max(span0, span1)
+        if minor_w < 0.005 or minor_w > 0.088 or major_w > 0.22:
+            continue
+        minor_axis = vt[1] if span0 >= span1 else vt[0]
+        jaw_yaw = float(np.arctan2(minor_axis[1], minor_axis[0]))
+
+        items.append(
+            DetectedItem(
+                center_base=np.array([cx, cy, local_z_tbl], dtype=np.float64),
+                table_z_m=local_z_tbl,
+                top_z_m=local_z_tbl + eff_h,
+                height_m=eff_h,
+                width_minor_m=minor_w,
+                width_major_m=major_w,
+                grasp_yaw_rad=jaw_yaw,
+                centroid_uv=(u_c, v_c),
+                area_px=area,
+                label=ilabel,
+                score=iscore,
+                target_box_key=target_bkey,
+            )
+        )
+
+    items.sort(key=lambda x: (-x.score, -x.area_px))
+    total_s = time.perf_counter() - t_total0
+    stats_out = PerceptionStats(
+        backend=backend,
+        sam3_wall_s=round(sam3_wall_s, 4),
+        sam3_server_timing_ms=sam3_server_timing_ms,
+        sam3_detections_raw=sam3_raw_count,
+        sam3_error=sam3_error,
+        rgbd_localize_s=round(max(0.0, total_s - sam3_wall_s), 4),
+        total_s=round(total_s, 4),
+    )
+    return items, boxes, stats_out
+
+
+def detect_items_and_box_rgbd(
+    rgb: np.ndarray,
+    depth_m: np.ndarray,
+    cal: CameraCalibration,
+    *,
+    sam3_client: SAM3RemoteClient | None = None,
+    item_prompts: Sequence[str] = ("orange cup", "cup", "bottle", "snack", "small object"),
+    box_prompts: Sequence[str] = ("cardboard box", "open box"),
+    safety: LiteArmSafetyAndIk | None = None,
+    q_arm: Sequence[float] | None = None,
+    gripper_norm: float = 1.0,
+    nominal_table_z_m: float = 0.115,
+    roi_base_xy: tuple[float, float, float, float] = (-0.45, 0.10, 0.08, 0.55),
+    min_item_height_m: float = 0.015,
+    max_item_height_m: float = 0.145,
+) -> tuple[list[DetectedItem], DetectedBox | None]:
+    """Backwards-compatible wrapper returning `(items, box)`."""
+    items, box, _ = detect_items_and_box_rgbd_with_stats(
+        rgb,
+        depth_m,
+        cal,
+        sam3_client=sam3_client,
+        item_prompts=item_prompts,
+        box_prompts=box_prompts,
+        safety=safety,
+        q_arm=q_arm,
+        gripper_norm=gripper_norm,
+        nominal_table_z_m=nominal_table_z_m,
+        roi_base_xy=roi_base_xy,
+        min_item_height_m=min_item_height_m,
+        max_item_height_m=max_item_height_m,
+    )
+    return items, box
+
+
+class PickPlaceBoxController:
+    """Plans and executes top-down RGB-D pick-and-place into a detected box."""
+
+    def __init__(
+        self,
+        *,
+        config_dir: str | Any = D405_CONFIG_DIR,
+        skip_safety_setup: bool = True,
+        nominal_table_z_m: float = 0.115,
+        dt_s: float = CONTROL_PERIOD_S,
+        max_joint_speed_rad_s: float = 0.65,
+        sam3_url: str | None = None,
+        box_xy_override: tuple[float, float] | None = None,
+        box_rim_z_override: float | None = None,
+    ) -> None:
+        self.cal: CalibrationBundle = load_calibration_bundle(
+            config_dir, skip_safety_setup=skip_safety_setup
+        )
+        self.skip_safety_setup = bool(skip_safety_setup)
+        self.nominal_table_z_m = float(nominal_table_z_m)
+        self.dt_s = float(dt_s)
+        self.max_joint_speed_rad_s = float(max_joint_speed_rad_s)
+        self.box_xy_override = box_xy_override
+        self.box_rim_z_override = box_rim_z_override
+        self.safety = LiteArmSafetyAndIk(
+            mount_plane=self.cal.mount_plane,
+            # Real robot base rests on green desk z=0.0; raised cardboard platform (~0.115 m)
+            # is checked separately by `_check_platform_clearance` over the workspace region.
+            table_z_m=-0.02,
+            pad_tcp_offset_z_m=PAD_TCP_OFFSET_Z_M,
+            tip_tcp_offset_z_m=TIP_TCP_OFFSET_Z_M,
+        )
+        self.sam3_client = None
+        if sam3_url:
+            from conveyor_sorting.perception.sam3_client import SAM3RemoteClient
+
+            self.sam3_client = SAM3RemoteClient(sam3_url, encode_fmt="jpeg", timeout_s=15.0)
+        self._last_meas: Mapping[str, Any] = {}
+        self._last_q_cmd: np.ndarray | None = None
+        self._frame_cb: Any = None
+        self._step_counter = 0
+        self._frame_stride = 5  # capture video frame at 10 Hz during 50 Hz arm loop
+
+    def _read_q_arm(self, meas: Mapping[str, Any]) -> np.ndarray:
+        return np.array([float(meas[JOINT_POSITION_KEYS[j]]) for j in ARM_JOINTS], dtype=np.float64)
+
+    def _read_gripper(self, meas: Mapping[str, Any]) -> float:
+        return float(meas[JOINT_POSITION_KEYS[GRIPPER_JOINT]])
+
+    def _cmd_dict(self, q_arm: Sequence[float], grip_norm: float) -> dict[str, np.ndarray]:
+        cmd = {GOAL_POSITION_KEYS[j]: np.float32(q_arm[i]) for i, j in enumerate(ARM_JOINTS)}
+        cmd[GOAL_POSITION_KEYS[GRIPPER_JOINT]] = np.float32(np.clip(grip_norm, 0.0, 1.0))
+        return cmd
+
+    def _move_joint_segment(
+        self,
+        dl: Any,
+        q_target: np.ndarray,
+        grip_start: float,
+        grip_end: float,
+        min_dur_s: float,
+        *,
+        label: str = "",
+        max_joint_speed_rad_s: float | None = None,
+    ) -> Mapping[str, Any]:
+        q_start = (
+            self._last_q_cmd.copy()
+            if self._last_q_cmd is not None
+            else self._read_q_arm(self._last_meas)
+        )
+        speed = float(self.max_joint_speed_rad_s if max_joint_speed_rad_s is None else max_joint_speed_rad_s)
+        max_delta = float(np.max(np.abs(q_target - q_start)))
+        dur_s = max(float(min_dur_s), max_delta / speed)
+        n_steps = max(2, int(round(dur_s / self.dt_s)))
+        meas = self._last_meas
+        for k in range(1, n_steps + 1):
+            u = _smoothstep_cos(k / n_steps)
+            q_cmd = (1.0 - u) * q_start + u * q_target
+            g_cmd = (1.0 - u) * grip_start + u * grip_end
+            meas = dl.step(self._cmd_dict(q_cmd, g_cmd))
+            self._last_meas = meas
+            self._last_q_cmd = q_cmd.copy()
+            self._step_counter += 1
+            if self._frame_cb is not None and (self._step_counter % self._frame_stride == 0):
+                self._frame_cb(meas, label)
+        return meas
+
+    def _hold(
+        self, dl: Any, q_arm: np.ndarray, grip_norm: float, dur_s: float, *, label: str = ""
+    ) -> Mapping[str, Any]:
+        n_steps = max(1, int(round(dur_s / self.dt_s)))
+        cmd = self._cmd_dict(q_arm, grip_norm)
+        meas = self._last_meas
+        for _ in range(n_steps):
+            meas = dl.step(cmd)
+            self._last_meas = meas
+            self._last_q_cmd = np.asarray(q_arm, dtype=np.float64).copy()
+            self._step_counter += 1
+            if self._frame_cb is not None and (self._step_counter % self._frame_stride == 0):
+                self._frame_cb(meas, label)
+        return meas
+
+    def _check_platform_clearance(
+        self,
+        q_a: np.ndarray,
+        q_b: np.ndarray,
+        platform_z_m: float,
+        *,
+        steps: int = 16,
+        min_clearance_m: float = 0.004,
+    ) -> str | None:
+        """Verifies fingertip stays above the raised cardboard platform whenever extended over it."""
+        for alpha in np.linspace(0.0, 1.0, max(2, steps)):
+            q = (1.0 - alpha) * q_a + alpha * q_b
+            t_ee = self.safety.fk_flange(q)
+            p_tip = t_ee[:3, 3] + t_ee[:3, :3] @ np.array([0.0, 0.0, TIP_TCP_OFFSET_Z_M])
+            r_xy = float(np.hypot(p_tip[0], p_tip[1]))
+            if r_xy >= 0.14 and float(p_tip[1]) >= 0.08:
+                if float(p_tip[2]) < float(platform_z_m) + float(min_clearance_m):
+                    return (
+                        f"tip_z={p_tip[2]:.4f}m < platform+{min_clearance_m*1000:.1f}mm "
+                        f"({platform_z_m + min_clearance_m:.4f}m) at xy=({p_tip[0]:.3f},{p_tip[1]:.3f})"
+                    )
+        return None
+
+    def _solve_topdown_reach(
+        self,
+        pos: np.ndarray,
+        *,
+        preferred_yaw_rad: float,
+        q_seed: np.ndarray | None = None,
+        tilt_candidates_deg: Sequence[float] = (0.0, 12.0, 22.0),
+        symmetric_yaw: bool = False,
+    ) -> np.ndarray:
+        j1_aim = float(np.arctan2(-pos[0], max(0.05, pos[1])))
+        seeds: list[np.ndarray] = []
+        if q_seed is not None:
+            seeds.append(np.asarray(q_seed, dtype=np.float64))
+        for j2_s, j4_s, j6_s in [
+            (0.0, -1.65, -1.40),
+            (-0.2, -1.60, -0.50),
+            (0.25, -1.25, -0.80),
+            (0.35, -1.10, -0.45),
+        ]:
+            seeds.append(np.array([j1_aim, j2_s, 0.0, j4_s, 0.0, j6_s, 0.0], dtype=np.float64))
+
+        q_ref = np.asarray(q_seed, dtype=np.float64) if q_seed is not None else seeds[0]
+        for tilt_deg in tilt_candidates_deg:
+            if symmetric_yaw:
+                yaw_opts = [
+                    preferred_yaw_rad,
+                    preferred_yaw_rad + 0.5 * np.pi,
+                    preferred_yaw_rad + 0.25 * np.pi,
+                    preferred_yaw_rad - 0.25 * np.pi,
+                ]
+            else:
+                # Non-round object (e.g. rectangular box): NEVER rotate 90 deg onto long edge!
+                yaw_opts = [preferred_yaw_rad, preferred_yaw_rad + np.pi]
+
+            best_q: np.ndarray | None = None
+            best_cost = float("inf")
+            for yaw in yaw_opts:
+                rot = _make_tilted_down_rot(
+                    (float(pos[0]), float(pos[1])),
+                    tilt_rad=np.deg2rad(tilt_deg),
+                    jaw_yaw_rad=float(yaw),
+                )
+                for sd in seeds:
+                    try:
+                        q = self.safety.solve_se3_ik(
+                            pos,
+                            rot,
+                            q_seed=sd,
+                            q_posture=q_ref,
+                            site="pad_tcp",
+                            max_iters=70,
+                            only_given_seed=True,
+                        )
+                        # Prefer minimal joint travel from q_ref and comfortable wrist margins
+                        margin_pen = float(np.sum(np.maximum(0.0, 0.25 - np.minimum(q - self.safety.q_min, self.safety.q_max - q))))
+                        cost = float(np.linalg.norm(q - q_ref)) + 3.0 * margin_pen + 0.25 * abs(float(q[4]))
+                        if cost < best_cost:
+                            best_cost = cost
+                            best_q = q
+                        # Early exit on clean low-travel solution (avoids redundant IK solves)
+                        if margin_pen == 0.0 and cost < 1.8:
+                            break
+                    except ValueError:
+                        continue
+                if best_q is not None and best_cost < 1.8:
+                    break
+            if best_q is not None:
+                return best_q
+        raise RuntimeError(f"No valid top-down IK found for target {np.round(pos, 4).tolist()}")
+
+    def plan_pick_and_place(
+        self,
+        item: DetectedItem,
+        box: DetectedBox,
+        *,
+        q_start: np.ndarray,
+        q_return: np.ndarray | None = None,
+        skip_unfold_if_safe: bool = True,
+    ) -> PickPlacePlan:
+        """Plans collision-checked joint waypoints from `q_start` -> pick -> drop -> `q_return`.
+
+        When `q_return` is omitted, returns to `q_start` (single-shot mode).
+        In `--loop` mode, pass `q_return=OBSERVE_POSE_Q` so the arm retracts directly to a
+        high, camera-clear observation pose between items instead of folding all the way
+        back to `q_start`.
+        """
+        q_s_raw = np.asarray(q_start, dtype=np.float64)
+        # Tolerate small (< 0.06 rad) gravity sag against folded rest hard-stops when arm was disabled
+        q_s_clamped = np.clip(q_s_raw, self.safety.q_min + 1.5e-3, self.safety.q_max - 1.5e-3)
+        if float(np.max(np.abs(q_s_clamped - q_s_raw))) <= 0.06:
+            q_s = q_s_clamped
+        else:
+            q_s = q_s_raw
+        q_post = (
+            q_s.copy()
+            if q_return is None
+            else np.clip(
+                np.asarray(q_return, dtype=np.float64),
+                self.safety.q_min + 1.5e-3,
+                self.safety.q_max - 1.5e-3,
+            )
+        )
+
+        ix, iy = float(item.center_base[0]), float(item.center_base[1])
+        z_tbl = float(item.table_z_m)
+        is_thin = item.height_m < 0.032
+        is_tall = item.height_m >= 0.125
+        if is_thin:
+            # All flat pens/markers (< 3.2 cm): unified 2.2 mm tip clearance above tabletop mat
+            z_pick = z_tbl + (TIP_TCP_OFFSET_Z_M - PAD_TCP_OFFSET_Z_M) + 0.0022
+            z_pre = max(z_pick + 0.095, item.top_z_m + 0.075)
+        elif is_tall:
+            # Tall bottles (~13-21 cm): grasp slightly above midpoint (55% height) so the hanging
+            # bottom clears the box rim comfortably without exceeding LiteArm vertical reach.
+            z_pick = float(np.clip(z_tbl + 0.55 * item.height_m, z_tbl + 0.065, item.top_z_m - 0.035))
+            z_pre = max(z_pick + 0.105, item.top_z_m + 0.045)
+        else:
+            # Descend to ~40% of object height so full rubber pads engage the body cleanly
+            # while fingertips (15.8 mm below pad center) ALWAYS stay >= 6 mm above the platform.
+            z_pick_min = z_tbl + 0.022
+            z_pick_max = max(z_pick_min, item.top_z_m - 0.018)
+            z_pick = float(np.clip(z_tbl + 0.40 * item.height_m, z_pick_min, z_pick_max))
+            z_pre = max(z_pick + 0.110, item.top_z_m + 0.055)
+        hang_below_pad = max(0.03, z_pick - z_tbl)
+        # Clear box rim with generous headroom for the hanging bottom of the grasped object
+        z_lift = max(float(box.rim_z_m) + hang_below_pad + 0.045, item.top_z_m + 0.090)
+
+        bx, by = float(box.center_base[0]), float(box.center_base[1])
+        # Keep bottom of grasped item well clear of the box rim even for tall bottles
+        z_above_box = max(float(box.rim_z_m) + max(0.095, hang_below_pad + 0.045), 0.305)
+        z_drop = max(float(box.rim_z_m) + (0.030 if is_thin else 0.015), z_tbl + hang_below_pad + 0.025)
+
+        is_round = (item.width_major_m / max(1e-3, item.width_minor_m)) < 1.30
+        if is_thin:
+            # Close firmly onto thin barrel (~8-20 mm); compliant MIT 3.5 mm lead caps clamping force
+            grip_norm_closed = 0.0
+        else:
+            # Target pinch width ~26 mm narrower than perceived upper width so compliant MIT
+            # lead stays saturated for firm holding force even on smooth tapered objects.
+            grip_norm_closed = float(np.clip((item.width_minor_m - 0.026) / 0.080, 0.08, 0.65))
+
+        j1_aim = float(np.clip(np.arctan2(-ix, max(0.05, iy)), self.safety.q_min[0], self.safety.q_max[0]))
+        # High elbow-up unfold waypoint above base so arm rises cleanly before moving over platform
+        q_unfold = np.clip(
+            np.array([j1_aim, -0.75, 0.0, -1.95, 0.0, -0.70, 0.0], dtype=np.float64),
+            self.safety.q_min,
+            self.safety.q_max,
+        )
+
+        pre_tilts = (0.0, 10.0, 20.0, 30.0) if is_tall else (0.0, 10.0, 20.0)
+        q_pre = self._solve_topdown_reach(
+            np.array([ix, iy, z_pre]),
+            preferred_yaw_rad=item.grasp_yaw_rad,
+            q_seed=q_unfold,
+            tilt_candidates_deg=pre_tilts,
+            symmetric_yaw=is_round or is_tall,
+        )
+        # Lock exact yaw achieved at q_pre so vertical descent pre->pick has zero wrist twist
+        r_pre = self.safety.fk_pad_tcp(q_pre)[:3, :3]
+        yaw_locked = float(np.arctan2(r_pre[1, 1], r_pre[0, 1]))
+        q_pick = self._solve_topdown_reach(
+            np.array([ix, iy, z_pick]),
+            preferred_yaw_rad=yaw_locked,
+            q_seed=q_pre,
+            tilt_candidates_deg=pre_tilts,
+            symmetric_yaw=is_tall,
+        )
+        q_lift = self._solve_topdown_reach(
+            np.array([ix, iy, z_lift]),
+            preferred_yaw_rad=yaw_locked,
+            q_seed=q_pick,
+            tilt_candidates_deg=(12.0, 20.0, 30.0, 0.0),
+            symmetric_yaw=True,
+        )
+
+        # If box center is near reach limit, pull slightly inward toward base while staying inside box
+        q_above_box = None
+        q_drop = None
+        drop_xy = (bx, by)
+        for pull_frac in (0.0, 0.08, 0.14, 0.20):
+            tx = bx * (1.0 - pull_frac)
+            ty = by * (1.0 - pull_frac)
+            # Ensure pulled drop target still lies well inside the open box footprint
+            if pull_frac > 0.0 and (
+                abs(tx - bx) > 0.38 * box.span_xy_m[0] or abs(ty - by) > 0.38 * box.span_xy_m[1]
+            ):
+                continue
+            try:
+                q_ab = self._solve_topdown_reach(
+                    np.array([tx, ty, z_above_box]),
+                    preferred_yaw_rad=yaw_locked,
+                    q_seed=q_lift,
+                    tilt_candidates_deg=(15.0, 25.0, 35.0),
+                    symmetric_yaw=True,
+                )
+                q_dr = self._solve_topdown_reach(
+                    np.array([tx, ty, z_drop]),
+                    preferred_yaw_rad=yaw_locked,
+                    q_seed=q_ab,
+                    tilt_candidates_deg=(15.0, 25.0, 35.0),
+                    symmetric_yaw=True,
+                )
+                q_above_box, q_drop = q_ab, q_dr
+                drop_xy = (float(tx), float(ty))
+                break
+            except RuntimeError:
+                continue
+
+        if q_above_box is None or q_drop is None:
+            raise RuntimeError(
+                f"Drop box at ({bx:.3f}, {by:.3f}, rim={box.rim_z_m:.3f}) is out of safe LiteArm reach."
+            )
+
+        # Skip redundant `q_unfold` when starting from an elevated pose (e.g. OBSERVE_POSE_Q)
+        # and the direct path `q_s -> q_pre` is already collision- and platform-clear.
+        skip_entry = False
+        if skip_unfold_if_safe and float(q_s[1]) > -1.35 and float(q_s[3]) > -2.60:
+            if (
+                self.safety.check_path_safe(q_s, q_pre, steps=16, gripper_norm=1.0) is None
+                and self._check_platform_clearance(q_s, q_pre, z_tbl, steps=16) is None
+            ):
+                skip_entry = True
+
+        # Skip redundant `q_unfold` on exit when returning to an elevated pose (`q_post`)
+        # and the direct path `q_above_box -> q_post` is already collision- and platform-clear.
+        skip_exit = False
+        if skip_unfold_if_safe and float(q_post[1]) > -1.35 and float(q_post[3]) > -2.60:
+            if (
+                self.safety.check_path_safe(q_above_box, q_post, steps=16, gripper_norm=1.0) is None
+                and self._check_platform_clearance(q_above_box, q_post, z_tbl, steps=16) is None
+            ):
+                skip_exit = True
+
+        all_segs: list[tuple[str, np.ndarray, np.ndarray, float]] = []
+        if skip_entry:
+            all_segs.append(("start->pre", q_s, q_pre, 1.0))
+        else:
+            all_segs.append(("start->unfold", q_s, q_unfold, 1.0))
+            all_segs.append(("unfold->pre", q_unfold, q_pre, 1.0))
+
+        all_segs.extend(
+            [
+                ("pre->pick", q_pre, q_pick, 1.0),
+                ("pick->lift", q_pick, q_lift, grip_norm_closed),
+                ("lift->above_box", q_lift, q_above_box, grip_norm_closed),
+                ("above_box->drop", q_above_box, q_drop, grip_norm_closed),
+                ("drop->above_box", q_drop, q_above_box, 1.0),
+            ]
+        )
+        if skip_exit:
+            all_segs.append(("above_box->post_place", q_above_box, q_post, 1.0))
+        else:
+            all_segs.append(("above_box->unfold", q_above_box, q_unfold, 1.0))
+            all_segs.append(("unfold->post_place", q_unfold, q_post, 1.0))
+
+        for seg_name, a, b, g_n in all_segs:
+            viol = self.safety.check_path_safe(a, b, steps=16, gripper_norm=g_n)
+            if viol is not None:
+                raise RuntimeError(f"Trajectory segment {seg_name} failed safety check: {viol}")
+            if seg_name in ("start->unfold", "unfold->post_place"):
+                # At folded q_start, fingertips hover just beside the mat edge (~0.120 m); check
+                # platform clearance on the moving portion while rising/returning.
+                seg_clr = -0.002
+            elif is_thin and seg_name in ("pre->pick", "pick->lift"):
+                seg_clr = 0.0012
+            else:
+                seg_clr = 0.004
+            p_err = self._check_platform_clearance(a, b, z_tbl, steps=16, min_clearance_m=seg_clr)
+            if p_err is not None:
+                raise RuntimeError(f"Trajectory segment {seg_name} failed platform clearance: {p_err}")
+
+        return PickPlacePlan(
+            item=item,
+            box=box,
+            grip_norm_closed=grip_norm_closed,
+            q_start=q_s,
+            q_unfold=q_unfold,
+            q_pre_pick=q_pre,
+            q_pick=q_pick,
+            q_lift=q_lift,
+            q_above_box=q_above_box,
+            q_drop=q_drop,
+            drop_target_xy=drop_xy,
+            q_post_place=q_post,
+            skip_unfold_entry=skip_entry,
+            skip_unfold_exit=skip_exit,
+        )
+
+    def execute_plan(
+        self,
+        dl: Any,
+        plan: PickPlacePlan,
+        *,
+        stage: str = "full",
+        frame_callback: Any = None,
+        phase_callback: Any = None,
+        initial_q_cmd: np.ndarray | None = None,
+    ) -> dict[str, Any]:
+        """Executes a validated `PickPlacePlan` (`stage='hover'` or `'full'`) to `plan.q_post_place`."""
+        self._frame_cb = frame_callback
+        self._step_counter = 0
+        t0 = time.perf_counter()
+        meas = dl.begin_stepping()
+        self._last_meas = meas
+        self._last_q_cmd = (
+            np.asarray(initial_q_cmd, dtype=np.float64).copy()
+            if initial_q_cmd is not None
+            else self._read_q_arm(meas)
+        )
+        g_cur = self._read_gripper(meas)
+        if frame_callback is not None:
+            frame_callback(meas, "start")
+
+        def _notify(phase: str) -> None:
+            if phase_callback is not None:
+                phase_callback(phase)
+
+        try:
+            if plan.skip_unfold_entry:
+                self._move_joint_segment(dl, plan.q_pre_pick, g_cur, 1.0, 1.2, label="pre_pick")
+            else:
+                self._move_joint_segment(dl, plan.q_unfold, g_cur, 1.0, 1.3, label="unfold")
+                self._move_joint_segment(dl, plan.q_pre_pick, 1.0, 1.0, 1.3, label="pre_pick")
+            self._hold(dl, plan.q_pre_pick, 1.0, 0.25, label="pre_pick_hold")
+            _notify("pre_pick_hold")
+
+            if stage == "hover":
+                self._move_joint_segment(dl, plan.q_above_box, 1.0, 1.0, 1.5, label="above_box")
+                self._hold(dl, plan.q_above_box, 1.0, 0.25, label="above_box_hold")
+                if not plan.skip_unfold_exit:
+                    self._move_joint_segment(dl, plan.q_unfold, 1.0, 1.0, 1.3, label="retract_unfold")
+                self._move_joint_segment(dl, plan.q_post_place, 1.0, 1.0, 1.3, label="post_place")
+                self._hold(dl, plan.q_post_place, 1.0, 0.30, label="settled")
+                dt_s = time.perf_counter() - t0
+                return {
+                    "status": "done",
+                    "stage": "hover",
+                    "item": plan.item.label,
+                    "steps": self._step_counter,
+                    "avg_step_ms": round(1000.0 * dt_s / max(1, self._step_counter), 2),
+                }
+
+            self._move_joint_segment(dl, plan.q_pick, 1.0, 1.0, 1.1, label="descend_pick")
+            self._hold(dl, plan.q_pick, 1.0, 0.18, label="pick_settle")
+            self._move_joint_segment(dl, plan.q_pick, 1.0, plan.grip_norm_closed, 0.9, label="grasp_close")
+            self._hold(dl, plan.q_pick, plan.grip_norm_closed, 0.45, label="grasp_hold")
+            _notify("grasp_hold")
+            self._move_joint_segment(dl, plan.q_lift, plan.grip_norm_closed, plan.grip_norm_closed, 1.1, label="lift")
+            _notify("lift")
+            self._move_joint_segment(dl, plan.q_above_box, plan.grip_norm_closed, plan.grip_norm_closed, 1.5, label="carry_to_box")
+            self._move_joint_segment(dl, plan.q_drop, plan.grip_norm_closed, plan.grip_norm_closed, 1.1, label="descend_drop")
+            self._move_joint_segment(dl, plan.q_drop, plan.grip_norm_closed, 1.0, 0.75, label="release")
+            self._hold(dl, plan.q_drop, 1.0, 0.30, label="release_hold")
+            _notify("release_hold")
+            self._move_joint_segment(dl, plan.q_above_box, 1.0, 1.0, 0.9, label="lift_clear_box")
+            if plan.skip_unfold_exit:
+                self._move_joint_segment(dl, plan.q_post_place, 1.0, 1.0, 1.2, label="observe_pose")
+                self._hold(dl, plan.q_post_place, 1.0, 0.25, label="settled")
+            else:
+                self._move_joint_segment(dl, plan.q_unfold, 1.0, 1.0, 1.3, label="retract_unfold")
+                self._move_joint_segment(dl, plan.q_post_place, 1.0, 1.0, 1.5, label="return_start")
+                self._hold(dl, plan.q_post_place, 1.0, 0.35, label="settled")
+        finally:
+            self._frame_cb = None
+            dl.end_stepping()
+        dt_s = time.perf_counter() - t0
+        return {
+            "status": "done",
+            "stage": "full",
+            "item": plan.item.label,
+            "grip_norm": plan.grip_norm_closed,
+            "drop_target_xy": plan.drop_target_xy,
+            "skip_unfold_entry": plan.skip_unfold_entry,
+            "skip_unfold_exit": plan.skip_unfold_exit,
+            "steps": self._step_counter,
+            "avg_step_ms": round(1000.0 * dt_s / max(1, self._step_counter), 2),
+        }
+
+    def move_to_pose(
+        self,
+        dl: Any,
+        q_target: np.ndarray,
+        *,
+        grip_norm: float = 1.0,
+        initial_q_cmd: np.ndarray | None = None,
+        label: str = "return_home",
+    ) -> dict[str, Any]:
+        """Smoothly returns the arm to a target joint pose (e.g. `q_initial` once at loop end)."""
+        q_tgt = np.clip(
+            np.asarray(q_target, dtype=np.float64),
+            self.safety.q_min + 1.5e-3,
+            self.safety.q_max - 1.5e-3,
+        )
+        self._frame_cb = None
+        self._step_counter = 0
+        t0 = time.perf_counter()
+        meas = dl.begin_stepping()
+        self._last_meas = meas
+        q_cur = (
+            np.asarray(initial_q_cmd, dtype=np.float64).copy()
+            if initial_q_cmd is not None
+            else self._read_q_arm(meas)
+        )
+        self._last_q_cmd = q_cur.copy()
+        g_cur = self._read_gripper(meas)
+        try:
+            q_cur_safe = np.clip(q_cur, self.safety.q_min + 1.5e-3, self.safety.q_max - 1.5e-3)
+            if self.safety.check_path_safe(q_cur_safe, q_tgt, steps=16, gripper_norm=grip_norm) is None:
+                self._move_joint_segment(dl, q_tgt, g_cur, grip_norm, 1.3, label=label)
+            else:
+                q_mid = np.clip(
+                    np.array([float(q_tgt[0]), -0.85, 0.0, -2.00, 0.0, -0.65, 0.0], dtype=np.float64),
+                    self.safety.q_min + 1.5e-3,
+                    self.safety.q_max - 1.5e-3,
+                )
+                self._move_joint_segment(dl, q_mid, g_cur, grip_norm, 1.2, label="return_mid")
+                self._move_joint_segment(dl, q_tgt, grip_norm, grip_norm, 1.3, label=label)
+            self._hold(dl, q_tgt, grip_norm, 0.30, label="home_settled")
+        finally:
+            dl.end_stepping()
+        return {"status": "done", "duration_s": round(time.perf_counter() - t0, 3)}

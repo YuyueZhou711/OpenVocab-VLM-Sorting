@@ -1,0 +1,636 @@
+"""Autonomous multi-box semantic sorting runner (Thor SAM 3 + D405 + LiteArm + LiteGrip).
+
+Routes detected tabletop items into designated color/type boxes (e.g., pens -> white box,
+plastic cups -> brown cardboard box) with zero Gemini runtime intervention, fast high
+`q_observe` chaining between cycles, continuous camera-view H.264 MP4 recording, and
+per-phase timing reports.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+from typing import Any
+
+import cv2
+import numpy as np
+
+from litearm_sim2real.constants import (
+    ARM_JOINTS,
+    CONTROL_PERIOD_S,
+    D405_CONFIG_DIR,
+    JOINT_POSITION_KEYS,
+    OVERHEAD_CAM,
+    OVERHEAD_CAM_DEPTH,
+)
+from litearm_sim2real.pick_place_box import (
+    OBSERVE_POSE_Q,
+    DetectedBox,
+    DetectedItem,
+    PickPlaceBoxController,
+    detect_items_and_boxes_rgbd_with_stats,
+)
+from litearm_sim2real.real_devices import (
+    LiteArmRealFollowerDevice,
+    RealSenseCameraDevice,
+    RemoteThorCameraDevice,
+    create_real_device_layer,
+    probe_hardware_readonly,
+)
+
+DEFAULT_SORT_RULES = [
+    "marker pen,pen,ballpoint pen,pencil -> white_box:white box,white container,white tray",
+    "paper cup,white cup,small cup,disposable cup,cup,bottle,drink bottle,plastic bottle,can,small container -> brown_box:cardboard box,brown cardboard box",
+]
+
+
+def _parse_sort_rules(rules: list[str]) -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
+    """Parses `'item1,item2 -> box_key:box_prompt1,box_prompt2'` rules."""
+    item_to_box: dict[str, str] = {}
+    box_prompts: dict[str, list[str]] = {}
+    for raw in rules:
+        if "->" not in raw or ":" not in raw:
+            raise ValueError(f"Invalid --sort-rule {raw!r}; expected 'items -> box_key:box_prompts'")
+        lhs, rhs = raw.split("->", 1)
+        bkey_raw, bprompts_raw = rhs.split(":", 1)
+        bkey = bkey_raw.strip()
+        if not bkey:
+            raise ValueError(f"Empty box key in --sort-rule {raw!r}")
+        bp_list = [s.strip() for s in bprompts_raw.split(",") if s.strip()]
+        box_prompts.setdefault(bkey, [])
+        for bp in bp_list:
+            if bp not in box_prompts[bkey]:
+                box_prompts[bkey].append(bp)
+        for ip in [s.strip() for s in lhs.split(",") if s.strip()]:
+            item_to_box[ip] = bkey
+    return item_to_box, {k: tuple(v) for k, v in box_prompts.items()}
+
+
+def _annotate_sorting_scene(
+    rgb: np.ndarray,
+    items: list[DetectedItem],
+    boxes: dict[str, DetectedBox],
+    cal: Any,
+    title: str = "",
+) -> np.ndarray:
+    vis = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    if title:
+        cv2.putText(vis, title, (16, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (255, 255, 255), 2)
+
+    box_colors = {"white_box": (255, 255, 255), "brown_box": (0, 180, 255)}
+    for bkey, bx in boxes.items():
+        col = box_colors.get(bkey, (255, 180, 0))
+        buv = (int(round(bx.centroid_uv[0])), int(round(bx.centroid_uv[1])))
+        cv2.drawMarker(vis, buv, col, cv2.MARKER_DIAMOND, 24, 3)
+        cv2.putText(
+            vis,
+            f"{bkey.upper()} ({bx.center_base[0]:.3f},{bx.center_base[1]:.3f}) rim={bx.rim_z_m:.3f}m",
+            (max(10, buv[0] - 160), max(28, buv[1] - 16)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            col,
+            2,
+        )
+
+    for idx, it in enumerate(items):
+        uv = (int(round(it.centroid_uv[0])), int(round(it.centroid_uv[1])))
+        col = (0, 255, 255) if it.target_box_key == "white_box" else (0, 255, 0)
+        cv2.circle(vis, uv, 9, col, 3)
+        # Draw gripper jaw-opening axis line (+/- 3 cm along grasp_yaw_rad)
+        dxy = 0.035 * np.array([np.cos(it.grasp_yaw_rad), np.sin(it.grasp_yaw_rad), 0.0])
+        p_a = it.center_base + np.array([0.0, 0.0, 0.5 * it.height_m]) + dxy
+        p_b = it.center_base + np.array([0.0, 0.0, 0.5 * it.height_m]) - dxy
+        uva = cal.base_to_pixel(p_a)
+        uvb = cal.base_to_pixel(p_b)
+        cv2.line(
+            vis,
+            (int(round(uva[0])), int(round(uva[1]))),
+            (int(round(uvb[0])), int(round(uvb[1]))),
+            (0, 0, 255),
+            2,
+        )
+        cv2.putText(
+            vis,
+            f"#{idx} {it.label} -> {it.target_box_key} ({it.center_base[0]:.3f},{it.center_base[1]:.3f}) "
+            f"h={it.height_m*100:.1f}cm w={it.width_minor_m*100:.1f}cm",
+            (max(10, uv[0] - 180), max(28, uv[1] - 16)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.52,
+            col,
+            2,
+        )
+    return vis
+
+
+def _save_video_and_sheet(
+    frames: list[tuple[np.ndarray, str]], out_dir: Path, stem: str
+) -> tuple[str, str, str]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if not frames:
+        return "", "", ""
+    raw_mp4 = out_dir / f"{stem}.mp4"
+    h264_mp4 = out_dir / f"{stem}_h264.mp4"
+    sheet_path = out_dir / f"{stem}_sheet.png"
+
+    h, w = frames[0][0].shape[:2]
+    writer = cv2.VideoWriter(str(raw_mp4), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (w, h))
+    annotated: list[np.ndarray] = []
+    for rgb, lbl in frames:
+        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        cv2.putText(bgr, lbl, (16, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (0, 255, 255), 2)
+        writer.write(bgr)
+        annotated.append(bgr)
+    writer.release()
+
+    idxs = sorted({int(x) for x in np.linspace(0, len(annotated) - 1, min(6, len(annotated)))})
+    tiles = [cv2.resize(annotated[i], (480, 270)) for i in idxs]
+    while len(tiles) < 6:
+        tiles.append(tiles[-1].copy())
+    sheet = np.vstack([np.hstack(tiles[:3]), np.hstack(tiles[3:6])])
+    cv2.imwrite(str(sheet_path), sheet)
+
+    # Transcode to universally playable H.264 MP4 if ffmpeg is installed
+    h264_out = ""
+    try:
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(raw_mp4),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "fast",
+                "-crf",
+                "20",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                str(h264_mp4),
+            ],
+            capture_output=True,
+            check=False,
+            timeout=60,
+        )
+        if proc.returncode == 0 and h264_mp4.exists() and h264_mp4.stat().st_size > 0:
+            h264_out = str(h264_mp4)
+    except Exception:  # noqa: BLE001
+        pass
+    if h264_out:
+        # Keep only the H.264 copy; the raw mp4v intermediate is deleted.
+        raw_mp4.unlink(missing_ok=True)
+        return "", h264_out, str(sheet_path)
+    # ffmpeg unavailable/failed: keep the raw stream as a fallback.
+    return str(raw_mp4), "", str(sheet_path)
+
+
+def _print_timing_table(report: dict[str, Any]) -> None:
+    print("\n================ AUTONOMOUS MULTI-BOX SORTING SUMMARY ================")
+    print("Runtime Gemini intervention : 0.000 s (100% standalone SAM 3 + control)")
+    print(f"Hardware connect & warmup   : {report['hardware_init_s']:.3f} s")
+    hdr = (
+        f"{'Cycle':<6} {'Item -> Box':<30} {'SAM3':>7} {'RGB-D':>7} "
+        f"{'IK':>6} {'Motion':>8} {'Verify':>7} {'Total':>8} {'Status':<8}"
+    )
+    print(hdr)
+    print("-" * len(hdr))
+    for c in report["cycles"]:
+        t = c["timing_s"]
+        route = f"{c['item_label']} -> {c['target_box']}"[:29]
+        status = "ERROR" if c.get("error") else ("OK" if c.get("removed_from_pick_spot") else "MISS")
+        print(
+            f"#{c['cycle']:<5} {route:<30} "
+            f"{t['sam3_wall_s']:>6.3f}s {t['rgbd_localize_s']:>6.3f}s "
+            f"{t['ik_plan_s']:>5.3f}s {t['motion_s']:>7.3f}s "
+            f"{t['verify_s']:>6.3f}s {t['cycle_total_s']:>7.3f}s {status:<8}"
+        )
+    print("-" * len(hdr))
+    if report.get("final_return_s", 0.0) > 0.0:
+        print(f"Final return to q_start     : {report['final_return_s']:.3f} s")
+    print(
+        f"Total wall time: {report['session_total_s']:.3f} s | "
+        f"Items sorted: {report['items_sorted']} | Remaining: {report['items_remaining']}"
+    )
+    print("======================================================================\n")
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--mode", choices=["probe", "real"], default="probe")
+    p.add_argument("--config-dir", type=Path, default=D405_CONFIG_DIR)
+    p.add_argument("--out-dir", type=Path, default=Path("outputs/sorting"))
+    p.add_argument("--sam3-url", type=str, default="http://192.168.55.1:8765")
+    p.add_argument("--camera-url", type=str, default="http://192.168.55.1:8766")
+    p.add_argument(
+        "--sort-rule",
+        action="append",
+        default=None,
+        help="Repeatable rule: 'item1,item2 -> box_key:box_prompt1,box_prompt2'",
+    )
+    p.add_argument("--grip-max-lead-mm", type=float, default=3.5)
+    p.add_argument("--max-joint-speed", type=float, default=0.65)
+    p.add_argument("--max-items", type=int, default=8)
+    p.add_argument("--max-consecutive-failures", type=int, default=2)
+    p.add_argument("--no-return-start", action="store_true")
+    p.add_argument("--go", action="store_true", help="Required arming flag for --mode=real")
+    args = p.parse_args()
+
+    rules = args.sort_rule if args.sort_rule else list(DEFAULT_SORT_RULES)
+    item_to_box, box_prompts_by_key = _parse_sort_rules(rules)
+
+    t_session0 = time.perf_counter()
+    session_tag = time.strftime("%Y%m%d_%H%M%S")
+    # Every run writes its artifacts into its own timestamped subdirectory.
+    session_dir = args.out_dir / session_tag
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+
+    t_hw0 = time.perf_counter()
+    hw = probe_hardware_readonly(realsense_serial=None)
+    print("[sort-live] Hardware probe:")
+    print(json.dumps(hw, indent=2, ensure_ascii=False))
+
+    ctrl = PickPlaceBoxController(
+        config_dir=args.config_dir,
+        skip_safety_setup=True,
+        max_joint_speed_rad_s=args.max_joint_speed,
+        sam3_url=args.sam3_url,
+    )
+    health = ctrl.sam3_client.health()
+    print(f"[sort-live] Thor SAM 3 healthy: {health}")
+
+    if args.camera_url.strip():
+        cam: Any = RemoteThorCameraDevice(args.camera_url.strip())
+    else:
+        cam = RealSenseCameraDevice(config_dir=args.config_dir)
+    cam.connect()
+    ctrl.cal.camera.validate_camera_match(live_serial=cam.camera_serial, live_k=cam.k_matrix)
+
+    if args.mode == "probe":
+        try:
+            meas = cam.get_measurements()
+            rgb = np.asarray(meas[OVERHEAD_CAM], dtype=np.uint8)
+            dep = np.asarray(meas[OVERHEAD_CAM_DEPTH], dtype=np.float32)
+        finally:
+            cam.close()
+        q_live = np.asarray(hw["litearm"]["q_rad"], dtype=np.float64) if hw["litearm"].get("connected") else None
+        items, boxes, pstats = detect_items_and_boxes_rgbd_with_stats(
+            rgb,
+            dep,
+            ctrl.cal.camera,
+            sam3_client=ctrl.sam3_client,
+            box_prompts_by_key=box_prompts_by_key,
+            item_prompt_to_box=item_to_box,
+            require_sam3=True,
+            safety=ctrl.safety,
+            q_arm=q_live,
+        )
+        session_dir.mkdir(parents=True, exist_ok=True)
+        preview_path = session_dir / f"probe_{session_tag}.png"
+        cv2.imwrite(
+            str(preview_path),
+            _annotate_sorting_scene(rgb, items, boxes, ctrl.cal.camera, title="SORTING PROBE (sam3)"),
+        )
+        print(f"[sort-live] Detected {len(boxes)} box(es): {list(boxes.keys())}")
+        for bk, bx in boxes.items():
+            print(f"  BOX {bk:10s}: xy=({bx.center_base[0]:.3f},{bx.center_base[1]:.3f}) rim_z={bx.rim_z_m:.3f}m span={tuple(round(v,3) for v in bx.span_xy_m)}")
+        print(f"[sort-live] Detected {len(items)} item(s) (sam3={pstats.sam3_wall_s:.3f}s, rgbd={pstats.rgbd_localize_s:.3f}s):")
+        all_ok = len(items) > 0
+        for idx, it in enumerate(items):
+            bx = boxes.get(it.target_box_key)
+            print(
+                f"  ITEM #{idx}: {it.label:18s} -> {it.target_box_key:10s} "
+                f"xy=({it.center_base[0]:.3f},{it.center_base[1]:.3f}) "
+                f"h={it.height_m*100:.1f}cm w=({it.width_minor_m*100:.1f}x{it.width_major_m*100:.1f})cm "
+                f"yaw={np.rad2deg(it.grasp_yaw_rad):.1f}deg"
+            )
+            if bx is None or q_live is None:
+                print(f"    -> CANNOT PLAN (missing box {it.target_box_key!r} or arm)")
+                all_ok = False
+                continue
+            t0 = time.perf_counter()
+            try:
+                q_in = q_live if idx == 0 else OBSERVE_POSE_Q
+                plan = ctrl.plan_pick_and_place(it, bx, q_start=q_in, q_return=OBSERVE_POSE_Q)
+                print(
+                    f"    -> SAFE in {time.perf_counter()-t0:.3f}s! "
+                    f"drop=({plan.drop_target_xy[0]:.3f},{plan.drop_target_xy[1]:.3f}) "
+                    f"grip_closed={plan.grip_norm_closed:.2f} skip_entry={plan.skip_unfold_entry} skip_exit={plan.skip_unfold_exit}"
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(f"    -> PLAN FAIL: {exc}")
+                all_ok = False
+        print(f"[sort-live] Saved preview: {preview_path}")
+        ctrl.sam3_client.close()
+        return 0 if all_ok else 1
+
+    if not args.go:
+        cam.close()
+        ctrl.sam3_client.close()
+        print("[sort-live] Refusing live motor execution without --go.")
+        return 2
+
+    session_dir.mkdir(parents=True, exist_ok=True)
+    follower = LiteArmRealFollowerDevice(
+        safety=ctrl.safety,
+        enable_motion=True,
+        grip_kp=90.0,
+        grip_kd=2.0,
+        grip_max_vel_mm_s=55.0,
+        grip_max_lead_mm=float(args.grip_max_lead_mm),
+    )
+    try:
+        follower.connect()
+    except Exception:
+        cam.close()
+        ctrl.sam3_client.close()
+        raise
+    hw_init_s = time.perf_counter() - t_hw0
+
+    dl = create_real_device_layer(follower, control_period_seconds=CONTROL_PERIOD_S)
+    q_initial = follower.current_arm_target_q.copy()
+    all_frames: list[tuple[np.ndarray, str]] = []
+    cycles_report: list[dict[str, Any]] = []
+    items_sorted = 0
+    items_remaining = 0
+    consecutive_misses = 0
+    final_return_s = 0.0
+    moved_any = False
+    known_boxes: dict[str, DetectedBox] = {}
+    cached_scan: tuple[np.ndarray, list[DetectedItem], dict[str, DetectedBox], Any, float] | None = None
+    session_error = ""
+
+    def _merge_boxes_and_filter(
+        det_items: list[DetectedItem], det_boxes: dict[str, DetectedBox]
+    ) -> tuple[list[DetectedItem], dict[str, DetectedBox]]:
+        # Boxes remain stationary during a session; keep known box footprints so filled boxes
+        # still exclude already-placed items even if SAM 3 temporarily misses a full box.
+        merged_boxes = dict(known_boxes)
+        merged_boxes.update(det_boxes)
+        known_boxes.update(det_boxes)
+        filtered: list[DetectedItem] = []
+        for it in det_items:
+            cx, cy = float(it.center_base[0]), float(it.center_base[1])
+            inside = any(
+                abs(cx - float(bx.center_base[0])) < 0.54 * bx.span_xy_m[0]
+                and abs(cy - float(bx.center_base[1])) < 0.54 * bx.span_xy_m[1]
+                for bx in merged_boxes.values()
+            )
+            if not inside:
+                filtered.append(it)
+        return filtered, merged_boxes
+
+    try:
+        for cycle_idx in range(1, max(1, int(args.max_items)) + 1):
+            t_cyc0 = time.perf_counter()
+            meas_arm = follower.get_measurements()
+            q_live = np.array([float(meas_arm[JOINT_POSITION_KEYS[j]]) for j in ARM_JOINTS], dtype=np.float64)
+
+            if cached_scan is not None:
+                rgb, items, boxes, pstats, capture_s = cached_scan
+                cached_scan = None
+                reused_scan = True
+            else:
+                reused_scan = False
+                t_cap0 = time.perf_counter()
+                meas_cam = cam.get_measurements()
+                rgb = np.asarray(meas_cam[OVERHEAD_CAM], dtype=np.uint8)
+                dep = np.asarray(meas_cam[OVERHEAD_CAM_DEPTH], dtype=np.float32)
+                capture_s = time.perf_counter() - t_cap0
+                items, boxes, pstats = detect_items_and_boxes_rgbd_with_stats(
+                    rgb,
+                    dep,
+                    ctrl.cal.camera,
+                    sam3_client=ctrl.sam3_client,
+                    box_prompts_by_key=box_prompts_by_key,
+                    item_prompt_to_box=item_to_box,
+                    require_sam3=True,
+                    safety=ctrl.safety,
+                    q_arm=q_live,
+                )
+            items, boxes = _merge_boxes_and_filter(items, boxes)
+
+            items_remaining = len(items)
+            if not items:
+                print(f"[sort-live] Cycle #{cycle_idx}: tabletop sorted & cleared (0 items remaining).")
+                break
+
+            before_path = session_dir / f"sort_{session_tag}_c{cycle_idx:02d}_before.png"
+            cv2.imwrite(
+                str(before_path),
+                _annotate_sorting_scene(rgb, items, boxes, ctrl.cal.camera, title=f"SORT #{cycle_idx} BEFORE"),
+            )
+
+            # Pick first plannable item whose target box was detected
+            t_ik0 = time.perf_counter()
+            target_item = items[0]
+            target_box: DetectedBox | None = None
+            plan = None
+            plan_errors: list[str] = []
+            for cand in items:
+                bx = boxes.get(cand.target_box_key)
+                if bx is None:
+                    plan_errors.append(f"{cand.label}: missing box {cand.target_box_key!r}")
+                    continue
+                try:
+                    plan = ctrl.plan_pick_and_place(cand, bx, q_start=q_live, q_return=OBSERVE_POSE_Q)
+                    target_item = cand
+                    target_box = bx
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    plan_errors.append(f"{cand.label}->{cand.target_box_key}: {exc}")
+            ik_s = time.perf_counter() - t_ik0
+
+            if plan is None or target_box is None:
+                err_msg = "; ".join(plan_errors)
+                print(f"[sort-live] Cycle #{cycle_idx} PLANNING FAILED: {err_msg}", flush=True)
+                session_error = err_msg
+                break
+
+            print(
+                f"[sort-live] Cycle #{cycle_idx}{' (cached)' if reused_scan else ''}: "
+                f"{target_item.label} ({target_item.center_base[0]:.3f},{target_item.center_base[1]:.3f}) "
+                f"-> {target_box.label} ({plan.drop_target_xy[0]:.3f},{plan.drop_target_xy[1]:.3f}) | "
+                f"sam3={0.0 if reused_scan else pstats.sam3_wall_s:.3f}s ik={ik_s:.3f}s",
+                flush=True,
+            )
+
+            cycle_frames: list[tuple[np.ndarray, str]] = []
+            banner = f"C{cycle_idx}: {target_item.label} -> {target_box.label}"
+
+            def _on_frame(_m: dict, lbl: str) -> None:
+                rgb_f = cam.get_latest_rgb_fast()
+                if rgb_f is not None:
+                    tag = f"{banner} | {lbl}"
+                    cycle_frames.append((rgb_f, tag))
+                    all_frames.append((rgb_f, tag))
+
+            grip_log: dict[str, dict[str, float]] = {}
+
+            def _on_phase(phase: str) -> None:
+                tel = follower.latest_gripper_telemetry
+                grip_log[phase] = tel
+                print(f"[sort-live]   phase {phase:14s} gripper={tel}", flush=True)
+
+            t_mot0 = time.perf_counter()
+            if hasattr(cam, "start_video_stream"):
+                cam.start_video_stream()
+            try:
+                res = ctrl.execute_plan(
+                    dl,
+                    plan,
+                    stage="full",
+                    frame_callback=_on_frame,
+                    phase_callback=_on_phase,
+                    initial_q_cmd=follower.current_arm_target_q,
+                )
+                moved_any = True
+            except Exception as exc:  # noqa: BLE001
+                session_error = str(exc)
+                print(f"[sort-live] Cycle #{cycle_idx} EXECUTION ERROR: {exc}", flush=True)
+                break
+            finally:
+                if hasattr(cam, "stop_video_stream"):
+                    cam.stop_video_stream()
+            motion_s = time.perf_counter() - t_mot0
+
+            # Settled verification at OBSERVE_POSE_Q (also serves as next cycle's perception!)
+            t_ver0 = time.perf_counter()
+            time.sleep(0.35)
+            meas_after_arm = follower.get_measurements()
+            q_after = np.array([float(meas_after_arm[JOINT_POSITION_KEYS[j]]) for j in ARM_JOINTS], dtype=np.float64)
+            t_vcap0 = time.perf_counter()
+            meas_after_cam = cam.get_measurements()
+            rgb_after = np.asarray(meas_after_cam[OVERHEAD_CAM], dtype=np.uint8)
+            dep_after = np.asarray(meas_after_cam[OVERHEAD_CAM_DEPTH], dtype=np.float32)
+            vcap_s = time.perf_counter() - t_vcap0
+            items_after, boxes_after, pstats_after = detect_items_and_boxes_rgbd_with_stats(
+                rgb_after,
+                dep_after,
+                ctrl.cal.camera,
+                sam3_client=ctrl.sam3_client,
+                box_prompts_by_key=box_prompts_by_key,
+                item_prompt_to_box=item_to_box,
+                require_sam3=True,
+                safety=ctrl.safety,
+                q_arm=q_after,
+            )
+            items_after, boxes_after = _merge_boxes_and_filter(items_after, boxes_after)
+            verify_s = time.perf_counter() - t_ver0
+            items_remaining = len(items_after)
+
+            orig_xy = target_item.center_base[:2]
+            still_there = any(
+                float(np.linalg.norm(it.center_base[:2] - orig_xy)) < 0.06 for it in items_after
+            )
+            removed = not still_there
+            if removed:
+                items_sorted += 1
+                consecutive_misses = 0
+            else:
+                consecutive_misses += 1
+
+            cycle_total_s = time.perf_counter() - t_cyc0
+            after_path = session_dir / f"sort_{session_tag}_c{cycle_idx:02d}_after.png"
+            cv2.imwrite(
+                str(after_path),
+                _annotate_sorting_scene(
+                    rgb_after, items_after, boxes_after, ctrl.cal.camera, title=f"SORT #{cycle_idx} AFTER"
+                ),
+            )
+            all_frames.append((rgb_after, f"{banner} | verified"))
+
+            cycles_report.append(
+                {
+                    "cycle": cycle_idx,
+                    "item_label": target_item.label,
+                    "target_box": target_box.label,
+                    "pick_xy_m": [round(float(target_item.center_base[0]), 4), round(float(target_item.center_base[1]), 4)],
+                    "drop_xy_m": [round(float(plan.drop_target_xy[0]), 4), round(float(plan.drop_target_xy[1]), 4)],
+                    "gripper_telemetry": grip_log,
+                    "removed_from_pick_spot": removed,
+                    "items_remaining_after": items_remaining,
+                    "execution_result": res,
+                    "artifacts": {"before": str(before_path), "after": str(after_path)},
+                    "timing_s": {
+                        "capture_s": 0.0 if reused_scan else round(capture_s, 4),
+                        "sam3_wall_s": 0.0 if reused_scan else round(pstats.sam3_wall_s, 4),
+                        "rgbd_localize_s": 0.0 if reused_scan else round(pstats.rgbd_localize_s, 4),
+                        "ik_plan_s": round(ik_s, 4),
+                        "motion_s": round(motion_s, 4),
+                        "verify_s": round(verify_s, 4),
+                        "cycle_total_s": round(cycle_total_s, 4),
+                    },
+                }
+            )
+
+            if items_remaining == 0 or consecutive_misses >= int(args.max_consecutive_failures):
+                break
+            cached_scan = (rgb_after, items_after, boxes_after, pstats_after, vcap_s)
+
+        if moved_any and not args.no_return_start and not session_error:
+            print("[sort-live] All items sorted; returning arm once to initial pose...", flush=True)
+            t_ret0 = time.perf_counter()
+            if hasattr(cam, "start_video_stream"):
+                cam.start_video_stream()
+            try:
+                ctrl.move_to_pose(
+                    dl,
+                    q_initial,
+                    grip_norm=1.0,
+                    initial_q_cmd=follower.current_arm_target_q,
+                    label="final_return_home",
+                )
+                rgb_end = cam.get_latest_rgb_fast()
+                if rgb_end is not None:
+                    for _ in range(8):
+                        all_frames.append((rgb_end, "SORTING COMPLETE"))
+            finally:
+                if hasattr(cam, "stop_video_stream"):
+                    cam.stop_video_stream()
+            final_return_s = time.perf_counter() - t_ret0
+    except KeyboardInterrupt:
+        session_error = "KeyboardInterrupt"
+    finally:
+        follower.close()
+        cam.close()
+        ctrl.sam3_client.close()
+
+        raw_mp4, h264_mp4, sheet_path = _save_video_and_sheet(
+            all_frames, session_dir, f"sorting_{session_tag}_full"
+        )
+        session_total_s = time.perf_counter() - t_session0
+        report = {
+            "session_tag": session_tag,
+            "rules": rules,
+            "grip_max_lead_mm": float(args.grip_max_lead_mm),
+            "gemini_runtime_intervention_s": 0.0,
+            "hardware_init_s": round(hw_init_s, 4),
+            "final_return_s": round(final_return_s, 4),
+            "session_total_s": round(session_total_s, 4),
+            "items_sorted": items_sorted,
+            "items_remaining": items_remaining,
+            "session_error": session_error,
+            "video_mp4": raw_mp4 or None,
+            "video_h264_mp4": h264_mp4,
+            "sheet_png": sheet_path,
+            "cycles": cycles_report,
+        }
+        report_path = session_dir / f"sorting_report_{session_tag}.json"
+        report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _print_timing_table(report)
+        print(f"[sort-live] Saved report : {report_path}")
+        if h264_mp4:
+            print(f"[sort-live] Saved H.264  : {h264_mp4}")
+        elif raw_mp4:
+            print(f"[sort-live] Saved MP4    : {raw_mp4}")
+    return 1 if session_error else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

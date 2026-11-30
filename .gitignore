@@ -1,0 +1,25 @@
+/.venv*/
+__pycache__/
+/.pytest_cache/
+/.claude/
+
+# Large simulation assets and generated MuJoCo dumps stay local.
+/assets/
+/third_party/
+/MJDATA.TXT
+/MJMODEL.TXT
+/MUJOCO_LOG.TXT
+
+# Real-machine outputs are committed; local logs and simulation outputs are not.
+/recordings/
+/outputs/cup_sim2real/mcap/
+/outputs/cup_sim2real/cup_invert_sim_sheet.png
+/outputs/cup_sim2real_pos2/
+/outputs/debug/
+/outputs/env_generalization/
+/outputs/irregular_generalization/
+/outputs/litearm/
+/outputs/multi_item/
+/outputs/sam3/
+/outputs/visual_upgrade/
+/outputs/yam/

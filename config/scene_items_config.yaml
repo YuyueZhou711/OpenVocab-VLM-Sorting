@@ -1,0 +1,255 @@
+# ==============================================================================
+# Multi-Item Conveyor Sorting Scene Configuration & Label/Category/Zone Mappings
+# ==============================================================================
+
+robot_default: "litearm"
+
+conveyor:
+  x: 0.36
+  half_len_y: 0.56
+  half_width_x: 0.088
+  top_z: 0.068
+  belt_speed_y: -0.050
+
+# Catalog of available items (5 SimReady assets + 2 procedural cookie packs).
+# All assets are normalized to canonical +Z front (Label), -Z back (blank),
+# +X long axis, +Y graspable narrow width, origin at AABB center (0, 0, 0).
+items:
+  protein_bar:
+    model_xml: "assets/items/protein_bar/model.xml"
+    source: "third_party/assets_simready/food_prepared_bar_h01.zip"
+    shape: "pillow_bar"
+    color: "lavender"
+    size_xyz_m: [0.12581, 0.04849, 0.01288]
+    mass_kg: 0.042
+    label_id: "LBL-BAR-01"
+    category: "snack_bar"
+
+  choco_tin:
+    model_xml: "assets/items/choco_tin/model.xml"
+    source: "third_party/assets_simready/food_processed_boxedFood_a01.zip"
+    shape: "rounded_box"
+    color: "red"
+    size_xyz_m: [0.10221, 0.06216, 0.03899]
+    mass_kg: 0.120
+    label_id: "LBL-BOX-01"
+    category: "boxed_food"
+
+  brownie_box:
+    model_xml: "assets/items/brownie_box/model.xml"
+    source: "third_party/assets_simready/food_processed_boxedFood_j01.zip"
+    shape: "carton_box"
+    color: "orange_tan"
+    size_xyz_m: [0.08103, 0.06782, 0.02704]
+    mass_kg: 0.065
+    label_id: "LBL-BOX-02"
+    category: "boxed_food"
+
+  pork_can:
+    model_xml: "assets/items/pork_can/model.xml"
+    source: "third_party/assets_simready/food_processed_cannedFood_h01(3).zip"
+    shape: "rounded_can"
+    color: "navy_yellow"
+    size_xyz_m: [0.08961, 0.05115, 0.04739]
+    mass_kg: 0.075
+    label_id: "LBL-CAN-01"
+    category: "canned_food"
+
+  tomato_can:
+    model_xml: "assets/items/tomato_can/model.xml"
+    source: "third_party/assets_simready/food_processed_cannedFood_l01.zip"
+    shape: "cylinder_can"
+    color: "crimson_silver"
+    size_xyz_m: [0.05675, 0.05675, 0.08804]
+    mass_kg: 0.085
+    label_id: "LBL-CAN-02"
+    category: "canned_food"
+
+  cookie_orange:
+    model_xml: "assets/items/cookie_orange/model.xml"
+    source: "procedural_pillow_pack"
+    shape: "pillow_pack"
+    color: "orange"
+    size_xyz_m: [0.08600, 0.06600, 0.02800]
+    mass_kg: 0.055
+    label_id: "LBL-CK-01"
+    category: "cookie_pack"
+
+  cookie_brown:
+    model_xml: "assets/items/cookie_brown/model.xml"
+    source: "procedural_pillow_pack"
+    shape: "pillow_pack"
+    color: "brown"
+    size_xyz_m: [0.08600, 0.06600, 0.02800]
+    mass_kg: 0.055
+    label_id: "LBL-CK-02"
+    category: "cookie_pack"
+
+  boxed_drink:
+    model_xml: "assets/items/boxed_drink/model.xml"
+    source: "third_party/assets_simready/food_beverage_boxedDrink_g01.zip"
+    shape: "irregular_drink_carton"
+    color: "blue_white"
+    size_xyz_m: [0.12155, 0.03699, 0.02810]
+    mass_kg: 0.095
+    label_id: "LBL-DRK-01"
+    category: "beverage_carton"
+
+  banana:
+    model_xml: "assets/items/banana/model.xml"
+    source: "third_party/assets_simready/food_produce_banana_o01.zip"
+    shape: "curved_produce"
+    color: "yellow"
+    size_xyz_m: [0.12778, 0.07663, 0.02456]
+    mass_kg: 0.075
+    label_id: "LBL-FRT-01"
+    category: "fresh_fruit"
+
+  mango:
+    model_xml: "assets/items/mango/model.xml"
+    source: "third_party/assets_simready/food_produce_mango_k01.zip"
+    shape: "ovoid_produce"
+    color: "green"
+    size_xyz_m: [0.10776, 0.05530, 0.04230]
+    mass_kg: 0.110
+    label_id: "LBL-FRT-02"
+    category: "fresh_fruit"
+
+  onion:
+    model_xml: "assets/items/onion/model.xml"
+    source: "third_party/assets_simready/food_produce_onion_c01.zip"
+    shape: "bulb_produce"
+    color: "purple_red"
+    size_xyz_m: [0.08549, 0.05345, 0.05191]
+    mass_kg: 0.085
+    label_id: "LBL-VEG-01"
+    category: "fresh_produce"
+
+  potato:
+    model_xml: "assets/items/potato/model.xml"
+    source: "third_party/assets_simready/food_produce_potato_m01.zip"
+    shape: "tuber_produce"
+    color: "brown"
+    size_xyz_m: [0.08283, 0.05137, 0.04403]
+    mass_kg: 0.095
+    label_id: "LBL-VEG-02"
+    category: "fresh_produce"
+
+# Explicit mapping: Front Label -> Semantic Category
+label_to_category:
+  LBL-BAR-01: "snack_bar"
+  LBL-BOX-01: "boxed_food"
+  LBL-BOX-02: "boxed_food"
+  LBL-CAN-01: "canned_food"
+  LBL-CAN-02: "canned_food"
+  LBL-CK-01: "cookie_pack"
+  LBL-CK-02: "cookie_pack"
+  LBL-DRK-01: "beverage_carton"
+  LBL-FRT-01: "fresh_fruit"
+  LBL-FRT-02: "fresh_fruit"
+  LBL-VEG-01: "fresh_produce"
+  LBL-VEG-02: "fresh_produce"
+
+# Explicit mapping: Semantic Category -> Sorting Zone (Bin)
+category_to_zone:
+  snack_bar: "zone_snacks"
+  fresh_fruit: "zone_snacks"
+  boxed_food: "zone_boxed"
+  canned_food: "zone_canned"
+  beverage_carton: "zone_canned"
+  cookie_pack: "zone_cookies"
+  fresh_produce: "zone_cookies"
+
+# Sorting Zones (colors matched to item packaging colors; verified within LiteArm & YAM Pro workspace)
+sorting_zones:
+  zone_snacks:
+    center_xy: [0.172, 0.255]
+    size_xy: [0.155, 0.155]
+    wall_h: 0.048
+    wall_t: 0.005
+    accent_rgb: [189, 193, 223]
+    label_text: "SNACKS"
+  zone_boxed:
+    center_xy: [0.172, 0.085]
+    size_xy: [0.155, 0.155]
+    wall_h: 0.048
+    wall_t: 0.005
+    accent_rgb: [224, 34, 52]
+    label_text: "BOXED"
+  zone_canned:
+    center_xy: [0.172, -0.085]
+    size_xy: [0.155, 0.155]
+    wall_h: 0.048
+    wall_t: 0.005
+    accent_rgb: [26, 62, 138]
+    label_text: "CANNED"
+  zone_cookies:
+    center_xy: [0.172, -0.255]
+    size_xy: [0.155, 0.155]
+    wall_h: 0.048
+    wall_t: 0.005
+    accent_rgb: [228, 100, 62]
+    label_text: "COOKIES"
+
+# Reset Randomization Constraints
+randomization:
+  min_items: 3
+  max_items: 5
+  front_up_probability: 0.5
+  yaw_range_rad: [-3.14159265, 3.14159265]
+  min_clearance_m: 0.015
+  belt_edge_margin_m: 0.008
+  # Verified top-down IK reachable workspace on conveyor for both LiteArm and YAM Pro
+  workspace_x_range_m: [0.305, 0.395]
+  workspace_y_range_m: [-0.240, 0.290]
+
+stage1_prompts:
+  - food package
+  - box
+  - can
+  - fruit
+  - vegetable
+  - snack bar
+  - pouch
+  - small dark object
+
+visual_prompts:
+  LBL-BAR-01:
+    - white bar wrapper with large dark blue text and blueberries
+  LBL-BOX-01:
+    - rectangular red metal tin with Chocolate Cookies text
+  LBL-BOX-02:
+    - white orange brownie box front
+  LBL-CAN-01:
+    - bright yellow plastic lid
+  LBL-CAN-02:
+    - round white metal tin can lid
+    - top of round metal tin can
+  LBL-CK-01:
+    - orange pouch with white label and round cookie
+  LBL-CK-02:
+    - dark brown pouch with beige barcode label
+  LBL-DRK-01:
+    - blue carton with orange mango juice picture
+  LBL-FRT-01:
+    - yellow banana
+  LBL-FRT-02:
+    - green mango
+  LBL-VEG-01:
+    - red onion
+    - purple onion
+    - dark red bulb vegetable
+  LBL-VEG-02:
+    - brown potato
+
+back_prompts:
+  - white back of candy bar with small barcode and fold seam
+  - dark olive brown metallic bottom of rectangular tin
+  - black and white nutrition label
+  - nutrition facts table
+
+unknown_prompts:
+  - food package
+  - box
+  - can
+  - pouch

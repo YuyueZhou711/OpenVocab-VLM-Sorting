@@ -1,0 +1,88 @@
+{
+  "camera_model": "RealSense D405",
+  "camera_serial": "352122273814",
+  "image_width": 1280,
+  "image_height": 720,
+  "depth_scale": 9.999999747378752e-05,
+  "K": [
+    [
+      656.5455322265625,
+      0.0,
+      628.7781372070312
+    ],
+    [
+      0.0,
+      654.9239501953125,
+      361.0375671386719
+    ],
+    [
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "dist_coeffs": [
+    -0.050248537212610245,
+    0.060200490057468414,
+    -0.00035040374496020377,
+    -0.00012949627125635743,
+    -0.02068926952779293
+  ],
+  "distortion_model": "inverse_brown_conrady",
+  "extrinsics_calibrated": true,
+  "R_base_cam": [
+    [
+      -0.4769151629960846,
+      0.8707469658945657,
+      -0.11979836680784081
+    ],
+    [
+      0.8784778631213325,
+      0.4766747848158102,
+      -0.03252373789369461
+    ],
+    [
+      0.02878491462892832,
+      -0.12075127703759095,
+      -0.9922653666149978
+    ]
+  ],
+  "p_base_cam": [
+    -0.20685878164837543,
+    0.31346738901885646,
+    0.6717944857362541
+  ],
+  "offset_m": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "xy_correction": null,
+  "depth_z_bias_m": 0.0,
+  "tcp_offset": 0.1626,
+  "configured_at": "2026-11-27 09:46:46",
+  "note": "Fresh camera profile initialized without extrinsics. Do NOT reuse legacy D435i calibration; run hand-eye calibration after connecting LiteArm.",
+  "reproj_px": 3.4829388635965692,
+  "handeye_studio_source": "/home/hzh/Code/yam_conveyor_sorting/hardware_config/handeye_eye_to_hand_TSAI_20261127_175137.json",
+  "handeye_studio_method": "TSAI",
+  "handeye_studio_metrics": {
+    "median_translation_mm": 3.4829388635965692,
+    "median_rotation_deg": 0.589709266330477,
+    "max_translation_mm": 7.268634447050395,
+    "max_rotation_deg": 1.2490587190917846,
+    "constant_frame_spread_mm": 11.524979829199474,
+    "constant_frame_spread_deg": 1.7729642925677165
+  },
+  "distortion_refinement": {
+    "refined_with_distortion": false
+  },
+  "finished": "2026-11-27T17:51:37+08:00",
+  "sdk_intrinsic_compensation": {
+    "z_bar_m": 0.45,
+    "dc_cam_m": [
+      0.0,
+      -0.01178427743538241,
+      0.030588025380083983
+    ]
+  }
+}

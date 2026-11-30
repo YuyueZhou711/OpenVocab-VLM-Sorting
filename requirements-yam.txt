@@ -1,0 +1,4 @@
+-r requirements.txt
+i2rt @ git+https://github.com/i2rt-robotics/i2rt.git@234d895b3e54439e5186c15209544a5d622bd8ef
+mink==1.1.0
+qpsolvers[daqp]==4.7.1
