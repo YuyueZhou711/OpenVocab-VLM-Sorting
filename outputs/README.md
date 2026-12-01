@@ -1,8 +1,9 @@
 # outputs/ 目录说明
 
-运行产物（视频、拼图、评估 JSON、mcap 录制）都放在这里。真机运行记录（`sorting/`、
-`pick_place_box/`、`camera_setup/`、`camera_snapshots/` 及 `cup_sim2real/` 的真机部分）
-随仓库提交；仿真输出与本目录下的临时调试产物由 `.gitignore` 排除。按功能分组如下：
+运行产物（视频、拼图、评估 JSON、mcap 录制）都放在这里。2026-11-30 整理并提交的
+真机记录（`sorting/`、`pick_place_box/`、`camera_setup/`、`camera_snapshots/` 及
+`cup_sim2real/` 的真机部分）保留在仓库中；此后新生成的输出默认由 `.gitignore` 排除，
+只留本地。按功能分组如下：
 
 | 目录 | 内容 | 主要生成脚本 |
 | --- | --- | --- |
