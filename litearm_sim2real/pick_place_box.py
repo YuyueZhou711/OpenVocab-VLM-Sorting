@@ -77,6 +77,9 @@ class PerceptionStats:
 #   arm NEVER swings backward into the overhead D405 camera pole behind the robot base
 # - >= 0.20 rad margin from every LiteArm joint bound (eliminates folded rest-stop sag)
 OBSERVE_POSE_Q = np.array([0.28, -1.52, 0.16, -2.85, 0.15, -0.26, 0.0], dtype=np.float64)
+# Real-hardware-verified fixed end-of-session parking pose (>=0.21 rad shoulder/elbow
+# margin, >=1.29 rad wrist margin, clear of overhead camera bracket & workspace FOV).
+FINAL_PARK_POSE_Q = OBSERVE_POSE_Q.copy()
 
 
 @dataclass(frozen=True)
@@ -97,11 +100,93 @@ class PickPlacePlan:
     q_post_place: np.ndarray = field(default_factory=lambda: OBSERVE_POSE_Q.copy())
     skip_unfold_entry: bool = False
     skip_unfold_exit: bool = False
+    end_at_unfold: bool = False
 
 
 def _smoothstep_cos(u: float) -> float:
     u = float(np.clip(u, 0.0, 1.0))
     return 0.5 * (1.0 - float(np.cos(np.pi * u)))
+
+
+def generate_box_drop_candidates(
+    box: DetectedBox,
+    item: DetectedItem,
+    placed_xy: Sequence[tuple[float, float]] = (),
+) -> list[tuple[float, float]]:
+    """Generates ordered in-box drop `(x, y)` slots that separate items inside the same box.
+
+    - Thin items (pens/markers): offsets across the box's shorter axis so multiple pens
+      land parallel and side-by-side without stacking.
+    - Upright items (bottles/cups/containers): 2x2 interior quadrant slots kept strictly
+      inside the box walls, prioritizing maximum separation from `placed_xy` and closer
+      arm reach as a tie-breaker.
+    Always appends the box center `(bx, by)` last as a safe fallback.
+    """
+    bx, by = float(box.center_base[0]), float(box.center_base[1])
+    sx, sy = float(box.span_xy_m[0]), float(box.span_xy_m[1])
+    is_thin = item.height_m < 0.032
+
+    raw_slots: list[tuple[float, float]] = []
+    if is_thin:
+        # Tight center-clustered offsets across the shorter axis so multiple pens land
+        # parallel near the center of the box (never close to the box walls).
+        if sx >= sy:
+            ry = max(0.0, min(0.018, 0.50 * sy - 0.040))
+            rx = max(0.0, min(0.016, 0.50 * sx - 0.060))
+            if ry >= 0.010:
+                raw_slots.extend([(bx, by - ry), (bx, by + ry)])
+            if rx >= 0.010:
+                raw_slots.extend([(bx + rx, by), (bx - rx, by)])
+        else:
+            rx = max(0.0, min(0.018, 0.50 * sx - 0.040))
+            ry = max(0.0, min(0.016, 0.50 * sy - 0.060))
+            if rx >= 0.010:
+                raw_slots.extend([(bx + rx, by), (bx - rx, by)])
+            if ry >= 0.010:
+                raw_slots.extend([(bx, by - ry), (bx, by + ry)])
+    else:
+        margin = max(0.050, 0.50 * float(item.width_minor_m) + 0.020)
+        rx = max(0.0, min(0.038, 0.50 * sx - margin))
+        ry_neg = max(0.0, min(0.038, 0.50 * sy - margin))
+        # Slightly tighter +y offset so boxes with an open right-hand flap stay well inside walls
+        ry_pos = max(0.0, min(0.026, 0.50 * sy - margin))
+        if rx >= 0.014 and (ry_neg >= 0.014 or ry_pos >= 0.014):
+            raw_slots.extend(
+                [
+                    (bx + rx, by - ry_neg),
+                    (bx - rx, by - ry_neg),
+                    (bx + rx, by + ry_pos),
+                    (bx - rx, by + ry_pos),
+                ]
+            )
+        elif rx >= 0.014:
+            raw_slots.extend([(bx + rx, by), (bx - rx, by)])
+        elif ry_neg >= 0.014:
+            raw_slots.extend([(bx, by - ry_neg), (bx, by + ry_pos)])
+
+    # Deduplicate near-identical slots
+    slots: list[tuple[float, float]] = []
+    for pt in raw_slots:
+        if all(float(np.hypot(pt[0] - q[0], pt[1] - q[1])) > 0.012 for q in slots):
+            slots.append(pt)
+
+    if placed_xy:
+        placed = [(float(px), float(py)) for px, py in placed_xy]
+        # Maximize minimum distance to already-placed items, breaking ties by closer arm reach
+        slots.sort(
+            key=lambda p: (
+                -min(float(np.hypot(p[0] - px, p[1] - py)) for px, py in placed),
+                0.15 * float(np.hypot(p[0], p[1])),
+            )
+        )
+    else:
+        # First item into an empty box: pick the easiest-to-reach interior slot so the rest stays open
+        slots.sort(key=lambda p: float(np.hypot(p[0], p[1])))
+
+    # Always keep center as a fallback candidate
+    if all(float(np.hypot(bx - q[0], by - q[1])) > 0.010 for q in slots):
+        slots.append((bx, by))
+    return slots
 
 
 def _make_tilted_down_rot(
@@ -157,6 +242,7 @@ def detect_items_and_box_rgbd_with_stats(
     q_arm: Sequence[float] | None = None,
     gripper_norm: float = 1.0,
     nominal_table_z_m: float = 0.115,
+    fixed_table_z_m: float | None = None,
     roi_base_xy: tuple[float, float, float, float] = (-0.45, 0.10, 0.08, 0.55),
     min_item_height_m: float = 0.015,
     max_item_height_m: float = 0.255,
@@ -190,7 +276,11 @@ def detect_items_and_box_rgbd_with_stats(
         dt = time.perf_counter() - t_total0
         return [], None, PerceptionStats(backend="local_rgbd", rgbd_localize_s=dt, total_s=dt)
 
-    z_table = _estimate_workspace_table_z(pts[in_roi], nominal_table_z_m)
+    z_table = (
+        float(fixed_table_z_m)
+        if fixed_table_z_m is not None
+        else _estimate_workspace_table_z(pts[in_roi], nominal_table_z_m)
+    )
     height_map = pts[..., 2] - z_table
 
     items: list[DetectedItem] = []
@@ -406,6 +496,7 @@ def detect_items_and_boxes_rgbd_with_stats(
     q_arm: Sequence[float] | None = None,
     gripper_norm: float = 1.0,
     nominal_table_z_m: float = 0.115,
+    fixed_table_z_m: float | None = None,
     roi_base_xy: tuple[float, float, float, float] = (-0.48, 0.12, 0.06, 0.58),
     min_item_height_m: float = -0.005,
     max_item_height_m: float = 0.22,
@@ -439,7 +530,11 @@ def detect_items_and_boxes_rgbd_with_stats(
         dt = time.perf_counter() - t_total0
         return [], {}, PerceptionStats(backend="local_rgbd", rgbd_localize_s=dt, total_s=dt)
 
-    z_table = _estimate_workspace_table_z(pts[in_roi], nominal_table_z_m)
+    z_table = (
+        float(fixed_table_z_m)
+        if fixed_table_z_m is not None
+        else _estimate_workspace_table_z(pts[in_roi], nominal_table_z_m)
+    )
     height_map = pts[..., 2] - z_table
 
     # Build flat prompt list & reverse lookup tables
@@ -663,6 +758,7 @@ def detect_items_and_box_rgbd(
     q_arm: Sequence[float] | None = None,
     gripper_norm: float = 1.0,
     nominal_table_z_m: float = 0.115,
+    fixed_table_z_m: float | None = None,
     roi_base_xy: tuple[float, float, float, float] = (-0.45, 0.10, 0.08, 0.55),
     min_item_height_m: float = 0.015,
     max_item_height_m: float = 0.145,
@@ -679,6 +775,7 @@ def detect_items_and_box_rgbd(
         q_arm=q_arm,
         gripper_norm=gripper_norm,
         nominal_table_z_m=nominal_table_z_m,
+        fixed_table_z_m=fixed_table_z_m,
         roi_base_xy=roi_base_xy,
         min_item_height_m=min_item_height_m,
         max_item_height_m=max_item_height_m,
@@ -695,6 +792,9 @@ class PickPlaceBoxController:
         config_dir: str | Any = D405_CONFIG_DIR,
         skip_safety_setup: bool = True,
         nominal_table_z_m: float = 0.115,
+        table_z_m: float = -0.02,
+        gravity_sag_z_m: float = 0.0,
+        motion_time_scale: float = 1.0,
         dt_s: float = CONTROL_PERIOD_S,
         max_joint_speed_rad_s: float = 0.65,
         sam3_url: str | None = None,
@@ -706,15 +806,15 @@ class PickPlaceBoxController:
         )
         self.skip_safety_setup = bool(skip_safety_setup)
         self.nominal_table_z_m = float(nominal_table_z_m)
+        self.gravity_sag_z_m = max(0.0, float(gravity_sag_z_m))
+        self.motion_time_scale = float(np.clip(motion_time_scale, 0.25, 2.0))
         self.dt_s = float(dt_s)
         self.max_joint_speed_rad_s = float(max_joint_speed_rad_s)
         self.box_xy_override = box_xy_override
         self.box_rim_z_override = box_rim_z_override
         self.safety = LiteArmSafetyAndIk(
             mount_plane=self.cal.mount_plane,
-            # Real robot base rests on green desk z=0.0; raised cardboard platform (~0.115 m)
-            # is checked separately by `_check_platform_clearance` over the workspace region.
-            table_z_m=-0.02,
+            table_z_m=float(table_z_m),
             pad_tcp_offset_z_m=PAD_TCP_OFFSET_Z_M,
             tip_tcp_offset_z_m=TIP_TCP_OFFSET_Z_M,
         )
@@ -889,14 +989,20 @@ class PickPlaceBoxController:
         q_start: np.ndarray,
         q_return: np.ndarray | None = None,
         skip_unfold_if_safe: bool = True,
+        end_at_unfold: bool = False,
+        placed_drop_xy: Sequence[tuple[float, float]] = (),
+        placed_max_top_z_m: float = 0.0,
     ) -> PickPlacePlan:
         """Plans collision-checked joint waypoints from `q_start` -> pick -> drop -> `q_return`.
 
-        When `q_return` is omitted, returns to `q_start` (single-shot mode).
+        With `end_at_unfold`, finish at the elevated retract waypoint for the next pick.
+        Otherwise, omitting `q_return` returns to `q_start` (single-shot mode).
         In `--loop` mode, pass `q_return=OBSERVE_POSE_Q` so the arm retracts directly to a
         high, camera-clear observation pose between items instead of folding all the way
         back to `q_start`.
         """
+        if end_at_unfold and q_return is not None:
+            raise ValueError("Choose either end_at_unfold or q_return")
         q_s_raw = np.asarray(q_start, dtype=np.float64)
         # Tolerate small (< 0.06 rad) gravity sag against folded rest hard-stops when arm was disabled
         q_s_clamped = np.clip(q_s_raw, self.safety.q_min + 1.5e-3, self.safety.q_max - 1.5e-3)
@@ -916,32 +1022,44 @@ class PickPlaceBoxController:
 
         ix, iy = float(item.center_base[0]), float(item.center_base[1])
         z_tbl = float(item.table_z_m)
+        sag_z = float(self.gravity_sag_z_m)
+        z_tbl_cmd = z_tbl + sag_z
         is_thin = item.height_m < 0.032
         is_tall = item.height_m >= 0.125
         if is_thin:
-            # All flat pens/markers (< 3.2 cm): unified 2.2 mm tip clearance above tabletop mat
-            z_pick = z_tbl + (TIP_TCP_OFFSET_Z_M - PAD_TCP_OFFSET_Z_M) + 0.0022
-            z_pre = max(z_pick + 0.095, item.top_z_m + 0.075)
+            # All flat pens/markers (< 3.2 cm): unified ~2.0 mm physical tip clearance above surface
+            # after compensating static downward gravity sag (`z_tbl_cmd = z_tbl + sag_z`).
+            z_pick = z_tbl_cmd + (TIP_TCP_OFFSET_Z_M - PAD_TCP_OFFSET_Z_M) + 0.0020
+            z_pre = max(z_pick + 0.095, item.top_z_m + 0.075 + sag_z)
         elif is_tall:
             # Tall bottles (~13-21 cm): grasp slightly above midpoint (55% height) so the hanging
             # bottom clears the box rim comfortably without exceeding LiteArm vertical reach.
-            z_pick = float(np.clip(z_tbl + 0.55 * item.height_m, z_tbl + 0.065, item.top_z_m - 0.035))
-            z_pre = max(z_pick + 0.105, item.top_z_m + 0.045)
+            z_pick = (
+                float(np.clip(z_tbl + 0.55 * item.height_m, z_tbl + 0.065, item.top_z_m - 0.035))
+                + sag_z
+            )
+            z_pre = max(z_pick + 0.105, item.top_z_m + 0.045 + sag_z)
         else:
             # Descend to ~40% of object height so full rubber pads engage the body cleanly
-            # while fingertips (15.8 mm below pad center) ALWAYS stay >= 6 mm above the platform.
+            # while fingertips (15.8 mm below pad center) ALWAYS stay >= 6 mm above the surface.
             z_pick_min = z_tbl + 0.022
             z_pick_max = max(z_pick_min, item.top_z_m - 0.018)
-            z_pick = float(np.clip(z_tbl + 0.40 * item.height_m, z_pick_min, z_pick_max))
-            z_pre = max(z_pick + 0.110, item.top_z_m + 0.055)
-        hang_below_pad = max(0.03, z_pick - z_tbl)
+            z_pick = float(np.clip(z_tbl + 0.40 * item.height_m, z_pick_min, z_pick_max)) + sag_z
+            z_pre = max(z_pick + 0.110, item.top_z_m + 0.055 + sag_z)
+        hang_below_pad = max(0.03, z_pick - z_tbl_cmd)
         # Clear box rim with generous headroom for the hanging bottom of the grasped object
-        z_lift = max(float(box.rim_z_m) + hang_below_pad + 0.045, item.top_z_m + 0.090)
+        z_lift = max(float(box.rim_z_m) + hang_below_pad + 0.045, item.top_z_m + 0.090) + sag_z
 
         bx, by = float(box.center_base[0]), float(box.center_base[1])
-        # Keep bottom of grasped item well clear of the box rim even for tall bottles
-        z_above_box = max(float(box.rim_z_m) + max(0.095, hang_below_pad + 0.045), 0.305)
-        z_drop = max(float(box.rim_z_m) + (0.030 if is_thin else 0.015), z_tbl + hang_below_pad + 0.025)
+        # Keep bottom of grasped item well clear of both the box rim and any already-placed tall item
+        effective_box_clear_z = max(float(box.rim_z_m), float(placed_max_top_z_m))
+        z_above_box = (
+            max(effective_box_clear_z + max(0.095, hang_below_pad + 0.045), z_tbl + 0.190) + sag_z
+        )
+        z_drop = (
+            max(float(box.rim_z_m) + (0.030 if is_thin else 0.015), z_tbl + hang_below_pad + 0.025)
+            + sag_z
+        )
 
         is_round = (item.width_major_m / max(1e-3, item.width_minor_m)) < 1.30
         if is_thin:
@@ -959,6 +1077,12 @@ class PickPlaceBoxController:
             self.safety.q_min,
             self.safety.q_max,
         )
+
+        if end_at_unfold:
+            # Retract the shoulder and elbow slightly further to clear the overhead
+            # camera while retaining an elevated starting pose for the next pre-pick.
+            q_post = q_unfold.copy()
+            q_post[[1, 3]] = [-1.20, -2.35]
 
         pre_tilts = (0.0, 10.0, 20.0, 30.0) if is_tall else (0.0, 10.0, 20.0)
         q_pre = self._solve_topdown_reach(
@@ -986,29 +1110,39 @@ class PickPlaceBoxController:
             symmetric_yaw=True,
         )
 
-        # If box center is near reach limit, pull slightly inward toward base while staying inside box
+        # Try partitioned in-box slots first (separating items placed into the same box),
+        # then fall back to inward-pulled box center if near LiteArm reach limit.
+        drop_candidates: list[tuple[float, float]] = generate_box_drop_candidates(
+            box, item, placed_drop_xy
+        )
+        for pull_frac in (0.08, 0.14, 0.20):
+            tx = bx * (1.0 - pull_frac)
+            ty = by * (1.0 - pull_frac)
+            if abs(tx - bx) <= 0.38 * box.span_xy_m[0] and abs(ty - by) <= 0.38 * box.span_xy_m[1]:
+                drop_candidates.append((float(tx), float(ty)))
+
+        # For thin pens, prefer aligning the pen barrel parallel to the box's longer axis
+        drop_pref_yaw = (
+            (0.5 * np.pi if box.span_xy_m[0] >= box.span_xy_m[1] else 0.0)
+            if is_thin
+            else yaw_locked
+        )
+
         q_above_box = None
         q_drop = None
         drop_xy = (bx, by)
-        for pull_frac in (0.0, 0.08, 0.14, 0.20):
-            tx = bx * (1.0 - pull_frac)
-            ty = by * (1.0 - pull_frac)
-            # Ensure pulled drop target still lies well inside the open box footprint
-            if pull_frac > 0.0 and (
-                abs(tx - bx) > 0.38 * box.span_xy_m[0] or abs(ty - by) > 0.38 * box.span_xy_m[1]
-            ):
-                continue
+        for tx, ty in drop_candidates:
             try:
                 q_ab = self._solve_topdown_reach(
                     np.array([tx, ty, z_above_box]),
-                    preferred_yaw_rad=yaw_locked,
+                    preferred_yaw_rad=drop_pref_yaw,
                     q_seed=q_lift,
                     tilt_candidates_deg=(15.0, 25.0, 35.0),
                     symmetric_yaw=True,
                 )
                 q_dr = self._solve_topdown_reach(
                     np.array([tx, ty, z_drop]),
-                    preferred_yaw_rad=yaw_locked,
+                    preferred_yaw_rad=drop_pref_yaw,
                     q_seed=q_ab,
                     tilt_candidates_deg=(15.0, 25.0, 35.0),
                     symmetric_yaw=True,
@@ -1030,17 +1164,17 @@ class PickPlaceBoxController:
         if skip_unfold_if_safe and float(q_s[1]) > -1.35 and float(q_s[3]) > -2.60:
             if (
                 self.safety.check_path_safe(q_s, q_pre, steps=16, gripper_norm=1.0) is None
-                and self._check_platform_clearance(q_s, q_pre, z_tbl, steps=16) is None
+                and self._check_platform_clearance(q_s, q_pre, z_tbl_cmd, steps=16) is None
             ):
                 skip_entry = True
 
         # Skip redundant `q_unfold` on exit when returning to an elevated pose (`q_post`)
         # and the direct path `q_above_box -> q_post` is already collision- and platform-clear.
         skip_exit = False
-        if skip_unfold_if_safe and float(q_post[1]) > -1.35 and float(q_post[3]) > -2.60:
+        if not end_at_unfold and skip_unfold_if_safe and float(q_post[1]) > -1.35 and float(q_post[3]) > -2.60:
             if (
                 self.safety.check_path_safe(q_above_box, q_post, steps=16, gripper_norm=1.0) is None
-                and self._check_platform_clearance(q_above_box, q_post, z_tbl, steps=16) is None
+                and self._check_platform_clearance(q_above_box, q_post, z_tbl_cmd, steps=16) is None
             ):
                 skip_exit = True
 
@@ -1060,7 +1194,9 @@ class PickPlaceBoxController:
                 ("drop->above_box", q_drop, q_above_box, 1.0),
             ]
         )
-        if skip_exit:
+        if end_at_unfold:
+            all_segs.append(("above_box->retract", q_above_box, q_post, 1.0))
+        elif skip_exit:
             all_segs.append(("above_box->post_place", q_above_box, q_post, 1.0))
         else:
             all_segs.append(("above_box->unfold", q_above_box, q_unfold, 1.0))
@@ -1078,7 +1214,7 @@ class PickPlaceBoxController:
                 seg_clr = 0.0012
             else:
                 seg_clr = 0.004
-            p_err = self._check_platform_clearance(a, b, z_tbl, steps=16, min_clearance_m=seg_clr)
+            p_err = self._check_platform_clearance(a, b, z_tbl_cmd, steps=16, min_clearance_m=seg_clr)
             if p_err is not None:
                 raise RuntimeError(f"Trajectory segment {seg_name} failed platform clearance: {p_err}")
 
@@ -1097,6 +1233,7 @@ class PickPlaceBoxController:
             q_post_place=q_post,
             skip_unfold_entry=skip_entry,
             skip_unfold_exit=skip_exit,
+            end_at_unfold=end_at_unfold,
         )
 
     def execute_plan(
@@ -1121,6 +1258,7 @@ class PickPlaceBoxController:
             else self._read_q_arm(meas)
         )
         g_cur = self._read_gripper(meas)
+        retract_target = plan.q_post_place if plan.end_at_unfold else plan.q_unfold
         if frame_callback is not None:
             frame_callback(meas, "start")
 
@@ -1128,22 +1266,29 @@ class PickPlaceBoxController:
             if phase_callback is not None:
                 phase_callback(phase)
 
+        def _seg_dur(base_s: float, *, floor_s: float = 0.25) -> float:
+            return max(floor_s, float(base_s) * self.motion_time_scale)
+
+        def _hold_dur(base_s: float, *, floor_s: float = 0.06) -> float:
+            return max(floor_s, float(base_s) * self.motion_time_scale)
+
         try:
             if plan.skip_unfold_entry:
-                self._move_joint_segment(dl, plan.q_pre_pick, g_cur, 1.0, 1.2, label="pre_pick")
+                self._move_joint_segment(dl, plan.q_pre_pick, g_cur, 1.0, _seg_dur(1.2), label="pre_pick")
             else:
-                self._move_joint_segment(dl, plan.q_unfold, g_cur, 1.0, 1.3, label="unfold")
-                self._move_joint_segment(dl, plan.q_pre_pick, 1.0, 1.0, 1.3, label="pre_pick")
-            self._hold(dl, plan.q_pre_pick, 1.0, 0.25, label="pre_pick_hold")
+                self._move_joint_segment(dl, plan.q_unfold, g_cur, 1.0, _seg_dur(1.3), label="unfold")
+                self._move_joint_segment(dl, plan.q_pre_pick, 1.0, 1.0, _seg_dur(1.3), label="pre_pick")
+            self._hold(dl, plan.q_pre_pick, 1.0, _hold_dur(0.25), label="pre_pick_hold")
             _notify("pre_pick_hold")
 
             if stage == "hover":
-                self._move_joint_segment(dl, plan.q_above_box, 1.0, 1.0, 1.5, label="above_box")
-                self._hold(dl, plan.q_above_box, 1.0, 0.25, label="above_box_hold")
+                self._move_joint_segment(dl, plan.q_above_box, 1.0, 1.0, _seg_dur(1.5), label="above_box")
+                self._hold(dl, plan.q_above_box, 1.0, _hold_dur(0.25), label="above_box_hold")
                 if not plan.skip_unfold_exit:
-                    self._move_joint_segment(dl, plan.q_unfold, 1.0, 1.0, 1.3, label="retract_unfold")
-                self._move_joint_segment(dl, plan.q_post_place, 1.0, 1.0, 1.3, label="post_place")
-                self._hold(dl, plan.q_post_place, 1.0, 0.30, label="settled")
+                    self._move_joint_segment(dl, retract_target, 1.0, 1.0, _seg_dur(1.3), label="retract_unfold")
+                if not plan.end_at_unfold:
+                    self._move_joint_segment(dl, plan.q_post_place, 1.0, 1.0, _seg_dur(1.3), label="post_place")
+                self._hold(dl, plan.q_post_place, 1.0, _hold_dur(0.30, floor_s=0.10), label="settled")
                 dt_s = time.perf_counter() - t0
                 return {
                     "status": "done",
@@ -1153,26 +1298,39 @@ class PickPlaceBoxController:
                     "avg_step_ms": round(1000.0 * dt_s / max(1, self._step_counter), 2),
                 }
 
-            self._move_joint_segment(dl, plan.q_pick, 1.0, 1.0, 1.1, label="descend_pick")
-            self._hold(dl, plan.q_pick, 1.0, 0.18, label="pick_settle")
-            self._move_joint_segment(dl, plan.q_pick, 1.0, plan.grip_norm_closed, 0.9, label="grasp_close")
-            self._hold(dl, plan.q_pick, plan.grip_norm_closed, 0.45, label="grasp_hold")
+            # Keep final downward approach to tabletop slightly damped to prevent hard overshoot
+            descend_dur = max(0.45, 1.1 * max(0.50, self.motion_time_scale))
+            self._move_joint_segment(dl, plan.q_pick, 1.0, 1.0, descend_dur, label="descend_pick")
+            self._hold(dl, plan.q_pick, 1.0, _hold_dur(0.18), label="pick_settle")
+            self._move_joint_segment(
+                dl, plan.q_pick, 1.0, plan.grip_norm_closed, _seg_dur(0.9, floor_s=0.35), label="grasp_close"
+            )
+            self._hold(dl, plan.q_pick, plan.grip_norm_closed, _hold_dur(0.45, floor_s=0.18), label="grasp_hold")
             _notify("grasp_hold")
-            self._move_joint_segment(dl, plan.q_lift, plan.grip_norm_closed, plan.grip_norm_closed, 1.1, label="lift")
+            self._move_joint_segment(
+                dl, plan.q_lift, plan.grip_norm_closed, plan.grip_norm_closed, _seg_dur(1.1), label="lift"
+            )
             _notify("lift")
-            self._move_joint_segment(dl, plan.q_above_box, plan.grip_norm_closed, plan.grip_norm_closed, 1.5, label="carry_to_box")
-            self._move_joint_segment(dl, plan.q_drop, plan.grip_norm_closed, plan.grip_norm_closed, 1.1, label="descend_drop")
-            self._move_joint_segment(dl, plan.q_drop, plan.grip_norm_closed, 1.0, 0.75, label="release")
-            self._hold(dl, plan.q_drop, 1.0, 0.30, label="release_hold")
+            self._move_joint_segment(
+                dl, plan.q_above_box, plan.grip_norm_closed, plan.grip_norm_closed, _seg_dur(1.5), label="carry_to_box"
+            )
+            self._move_joint_segment(
+                dl, plan.q_drop, plan.grip_norm_closed, plan.grip_norm_closed, _seg_dur(1.1), label="descend_drop"
+            )
+            self._move_joint_segment(
+                dl, plan.q_drop, plan.grip_norm_closed, 1.0, _seg_dur(0.75, floor_s=0.30), label="release"
+            )
+            self._hold(dl, plan.q_drop, 1.0, _hold_dur(0.30, floor_s=0.10), label="release_hold")
             _notify("release_hold")
-            self._move_joint_segment(dl, plan.q_above_box, 1.0, 1.0, 0.9, label="lift_clear_box")
+            self._move_joint_segment(dl, plan.q_above_box, 1.0, 1.0, _seg_dur(0.9), label="lift_clear_box")
             if plan.skip_unfold_exit:
-                self._move_joint_segment(dl, plan.q_post_place, 1.0, 1.0, 1.2, label="observe_pose")
-                self._hold(dl, plan.q_post_place, 1.0, 0.25, label="settled")
+                self._move_joint_segment(dl, plan.q_post_place, 1.0, 1.0, _seg_dur(1.2), label="observe_pose")
+                self._hold(dl, plan.q_post_place, 1.0, _hold_dur(0.25, floor_s=0.10), label="settled")
             else:
-                self._move_joint_segment(dl, plan.q_unfold, 1.0, 1.0, 1.3, label="retract_unfold")
-                self._move_joint_segment(dl, plan.q_post_place, 1.0, 1.0, 1.5, label="return_start")
-                self._hold(dl, plan.q_post_place, 1.0, 0.35, label="settled")
+                self._move_joint_segment(dl, retract_target, 1.0, 1.0, _seg_dur(1.3), label="retract_unfold")
+                if not plan.end_at_unfold:
+                    self._move_joint_segment(dl, plan.q_post_place, 1.0, 1.0, _seg_dur(1.5), label="return_start")
+                self._hold(dl, plan.q_post_place, 1.0, _hold_dur(0.35, floor_s=0.10), label="settled")
         finally:
             self._frame_cb = None
             dl.end_stepping()
@@ -1197,8 +1355,11 @@ class PickPlaceBoxController:
         grip_norm: float = 1.0,
         initial_q_cmd: np.ndarray | None = None,
         label: str = "return_home",
+        platform_z_m: float | None = None,
+        max_joint_speed_rad_s: float | None = None,
+        min_duration_s: float | None = None,
     ) -> dict[str, Any]:
-        """Smoothly returns the arm to a target joint pose (e.g. `q_initial` once at loop end)."""
+        """Smoothly moves the arm to a target joint pose (e.g. `FINAL_PARK_POSE_Q` at loop end)."""
         q_tgt = np.clip(
             np.asarray(q_target, dtype=np.float64),
             self.safety.q_min + 1.5e-3,
@@ -1218,17 +1379,51 @@ class PickPlaceBoxController:
         g_cur = self._read_gripper(meas)
         try:
             q_cur_safe = np.clip(q_cur, self.safety.q_min + 1.5e-3, self.safety.q_max - 1.5e-3)
-            if self.safety.check_path_safe(q_cur_safe, q_tgt, steps=16, gripper_norm=grip_norm) is None:
-                self._move_joint_segment(dl, q_tgt, g_cur, grip_norm, 1.3, label=label)
+
+            def path_clear(start: np.ndarray, goal: np.ndarray) -> bool:
+                return (
+                    self.safety.check_path_safe(start, goal, steps=32, gripper_norm=grip_norm) is None
+                    and (
+                        platform_z_m is None
+                        or self._check_platform_clearance(start, goal, platform_z_m, steps=32) is None
+                    )
+                )
+
+            spd = (
+                float(max_joint_speed_rad_s)
+                if max_joint_speed_rad_s is not None
+                else self.max_joint_speed_rad_s
+            )
+            s_dur = (
+                float(min_duration_s)
+                if min_duration_s is not None
+                else max(0.35, 1.3 * self.motion_time_scale)
+            )
+            mid_dur = (
+                max(0.8, 0.9 * float(min_duration_s))
+                if min_duration_s is not None
+                else max(0.35, 1.2 * self.motion_time_scale)
+            )
+            hold_dur = 0.30 if min_duration_s is not None else max(0.10, 0.30 * self.motion_time_scale)
+            if path_clear(q_cur_safe, q_tgt):
+                self._move_joint_segment(
+                    dl, q_tgt, g_cur, grip_norm, s_dur, label=label, max_joint_speed_rad_s=spd
+                )
             else:
                 q_mid = np.clip(
                     np.array([float(q_tgt[0]), -0.85, 0.0, -2.00, 0.0, -0.65, 0.0], dtype=np.float64),
                     self.safety.q_min + 1.5e-3,
                     self.safety.q_max - 1.5e-3,
                 )
-                self._move_joint_segment(dl, q_mid, g_cur, grip_norm, 1.2, label="return_mid")
-                self._move_joint_segment(dl, q_tgt, grip_norm, grip_norm, 1.3, label=label)
-            self._hold(dl, q_tgt, grip_norm, 0.30, label="home_settled")
+                if not (path_clear(q_cur_safe, q_mid) and path_clear(q_mid, q_tgt)):
+                    raise RuntimeError(f"No checked return path to {label}")
+                self._move_joint_segment(
+                    dl, q_mid, g_cur, grip_norm, mid_dur, label="return_mid", max_joint_speed_rad_s=spd
+                )
+                self._move_joint_segment(
+                    dl, q_tgt, grip_norm, grip_norm, s_dur, label=label, max_joint_speed_rad_s=spd
+                )
+            self._hold(dl, q_tgt, grip_norm, hold_dur, label="home_settled")
         finally:
             dl.end_stepping()
         return {"status": "done", "duration_s": round(time.perf_counter() - t0, 3)}

@@ -1,9 +1,8 @@
 """Autonomous multi-box semantic sorting runner (Thor SAM 3 + D405 + LiteArm + LiteGrip).
 
 Routes detected tabletop items into designated color/type boxes (e.g., pens -> white box,
-plastic cups -> brown cardboard box) with zero Gemini runtime intervention, fast high
-`q_observe` chaining between cycles, continuous camera-view H.264 MP4 recording, and
-per-phase timing reports.
+plastic cups -> brown cardboard box) with elevated retract waypoints between cycles,
+continuous camera-view H.264 MP4 recording, and per-phase timing reports.
 """
 
 from __future__ import annotations
@@ -28,6 +27,7 @@ from litearm_sim2real.constants import (
     OVERHEAD_CAM_DEPTH,
 )
 from litearm_sim2real.pick_place_box import (
+    FINAL_PARK_POSE_Q,
     OBSERVE_POSE_Q,
     DetectedBox,
     DetectedItem,
@@ -43,8 +43,8 @@ from litearm_sim2real.real_devices import (
 )
 
 DEFAULT_SORT_RULES = [
-    "marker pen,pen,ballpoint pen,pencil -> white_box:white box,white container,white tray",
-    "paper cup,white cup,small cup,disposable cup,cup,bottle,drink bottle,plastic bottle,can,small container -> brown_box:cardboard box,brown cardboard box",
+    "marker pen,pen,ballpoint pen,pencil -> white_box:white box",
+    "paper cup,white cup,small cup,cup,bottle,drink bottle,plastic bottle,small container -> brown_box:cardboard box,brown cardboard box",
 ]
 
 
@@ -68,6 +68,14 @@ def _parse_sort_rules(rules: list[str]) -> tuple[dict[str, str], dict[str, tuple
         for ip in [s.strip() for s in lhs.split(",") if s.strip()]:
             item_to_box[ip] = bkey
     return item_to_box, {k: tuple(v) for k, v in box_prompts.items()}
+
+
+def _overlaps_robot_mask(item: DetectedItem, mask: np.ndarray) -> bool:
+    """Check the previous detection's neighborhood for camera occlusion."""
+    u, v = (round(x) for x in item.centroid_uv)
+    radius = max(1, int(np.ceil(np.sqrt(item.area_px / np.pi))))
+    patch = mask[max(0, v - radius):v + radius + 1, max(0, u - radius):u + radius + 1]
+    return bool(patch.any())
 
 
 def _annotate_sorting_scene(
@@ -234,12 +242,52 @@ def main() -> int:
         help="Repeatable rule: 'item1,item2 -> box_key:box_prompt1,box_prompt2'",
     )
     p.add_argument("--grip-max-lead-mm", type=float, default=3.5)
+    p.add_argument("--grip-vel-mm-s", type=float, default=55.0)
     p.add_argument("--max-joint-speed", type=float, default=0.65)
+    p.add_argument(
+        "--return-speed",
+        type=float,
+        default=0.55,
+        help="Independent slower joint speed (rad/s) for returning to the fixed end park pose.",
+    )
+    p.add_argument(
+        "--speed-scale",
+        type=float,
+        default=1.0,
+        help="Time scale for motion segment minimum durations and holds (<1.0 = faster).",
+    )
     p.add_argument("--max-items", type=int, default=8)
     p.add_argument("--max-consecutive-failures", type=int, default=2)
+    p.add_argument(
+        "--fixed-table-z",
+        type=float,
+        default=-0.0031,
+        help="Calibrated physical tabletop/mouse-pad surface Z in base frame (m).",
+    )
+    p.add_argument(
+        "--auto-table-z",
+        action="store_true",
+        help="Estimate tabletop Z dynamically from depth instead of using --fixed-table-z.",
+    )
+    p.add_argument(
+        "--gravity-sag-m",
+        type=float,
+        default=0.0050,
+        help="Effective downward tip gravity sag compensation under ARM_FOLLOW_KP (m).",
+    )
     p.add_argument("--no-return-start", action="store_true")
     p.add_argument("--go", action="store_true", help="Required arming flag for --mode=real")
     args = p.parse_args()
+
+    fixed_table_z = None if args.auto_table_z else float(args.fixed_table_z)
+    gravity_sag_m = max(0.0, float(args.gravity_sag_m))
+    # Hard safety floor enforces z_tip_cmd >= fixed_table_z + gravity_sag_m (+0.0068 m default),
+    # matching TABLE_TIP_MARGIN_M = 0.002 m in LiteArmSafetyAndIk.
+    safety_table_z = (
+        fixed_table_z + gravity_sag_m - 0.0020
+        if fixed_table_z is not None
+        else -0.02
+    )
 
     rules = args.sort_rule if args.sort_rule else list(DEFAULT_SORT_RULES)
     item_to_box, box_prompts_by_key = _parse_sort_rules(rules)
@@ -258,8 +306,18 @@ def main() -> int:
     ctrl = PickPlaceBoxController(
         config_dir=args.config_dir,
         skip_safety_setup=True,
+        table_z_m=safety_table_z,
+        gravity_sag_z_m=gravity_sag_m,
+        motion_time_scale=float(args.speed_scale),
         max_joint_speed_rad_s=args.max_joint_speed,
         sam3_url=args.sam3_url,
+    )
+    print(
+        f"[sort-live] Tabletop calibration: fixed_table_z={fixed_table_z}m, "
+        f"gravity_sag={gravity_sag_m*1000:.1f}mm, "
+        f"hard_tip_floor={ctrl.safety.table_z_m + ctrl.safety.tip_table_margin_m:+.4f}m | "
+        f"speed: vmax={args.max_joint_speed:.2f}rad/s scale={ctrl.motion_time_scale:.2f} grip_v={args.grip_vel_mm_s:.0f}mm/s",
+        flush=True,
     )
     health = ctrl.sam3_client.health()
     print(f"[sort-live] Thor SAM 3 healthy: {health}")
@@ -289,6 +347,7 @@ def main() -> int:
             require_sam3=True,
             safety=ctrl.safety,
             q_arm=q_live,
+            fixed_table_z_m=fixed_table_z,
         )
         session_dir.mkdir(parents=True, exist_ok=True)
         preview_path = session_dir / f"probe_{session_tag}.png"
@@ -301,6 +360,9 @@ def main() -> int:
             print(f"  BOX {bk:10s}: xy=({bx.center_base[0]:.3f},{bx.center_base[1]:.3f}) rim_z={bx.rim_z_m:.3f}m span={tuple(round(v,3) for v in bx.span_xy_m)}")
         print(f"[sort-live] Detected {len(items)} item(s) (sam3={pstats.sam3_wall_s:.3f}s, rgbd={pstats.rgbd_localize_s:.3f}s):")
         all_ok = len(items) > 0
+        q_in = q_live
+        probe_placed_xy: dict[str, list[tuple[float, float]]] = {}
+        probe_placed_z: dict[str, float] = {}
         for idx, it in enumerate(items):
             bx = boxes.get(it.target_box_key)
             print(
@@ -315,8 +377,17 @@ def main() -> int:
                 continue
             t0 = time.perf_counter()
             try:
-                q_in = q_live if idx == 0 else OBSERVE_POSE_Q
-                plan = ctrl.plan_pick_and_place(it, bx, q_start=q_in, q_return=OBSERVE_POSE_Q)
+                plan = ctrl.plan_pick_and_place(
+                    it,
+                    bx,
+                    q_start=q_in,
+                    end_at_unfold=True,
+                    placed_drop_xy=probe_placed_xy.get(bx.label, ()),
+                    placed_max_top_z_m=probe_placed_z.get(bx.label, 0.0),
+                )
+                probe_placed_xy.setdefault(bx.label, []).append(plan.drop_target_xy)
+                probe_placed_z[bx.label] = max(probe_placed_z.get(bx.label, 0.0), float(it.top_z_m))
+                q_in = plan.q_post_place
                 print(
                     f"    -> SAFE in {time.perf_counter()-t0:.3f}s! "
                     f"drop=({plan.drop_target_xy[0]:.3f},{plan.drop_target_xy[1]:.3f}) "
@@ -341,7 +412,7 @@ def main() -> int:
         enable_motion=True,
         grip_kp=90.0,
         grip_kd=2.0,
-        grip_max_vel_mm_s=55.0,
+        grip_max_vel_mm_s=float(args.grip_vel_mm_s),
         grip_max_lead_mm=float(args.grip_max_lead_mm),
     )
     try:
@@ -362,6 +433,8 @@ def main() -> int:
     final_return_s = 0.0
     moved_any = False
     known_boxes: dict[str, DetectedBox] = {}
+    placed_drops_by_box: dict[str, list[tuple[float, float]]] = {}
+    placed_max_z_by_box: dict[str, float] = {}
     cached_scan: tuple[np.ndarray, list[DetectedItem], dict[str, DetectedBox], Any, float] | None = None
     session_error = ""
 
@@ -412,6 +485,7 @@ def main() -> int:
                     require_sam3=True,
                     safety=ctrl.safety,
                     q_arm=q_live,
+                    fixed_table_z_m=fixed_table_z,
                 )
             items, boxes = _merge_boxes_and_filter(items, boxes)
 
@@ -438,7 +512,14 @@ def main() -> int:
                     plan_errors.append(f"{cand.label}: missing box {cand.target_box_key!r}")
                     continue
                 try:
-                    plan = ctrl.plan_pick_and_place(cand, bx, q_start=q_live, q_return=OBSERVE_POSE_Q)
+                    plan = ctrl.plan_pick_and_place(
+                        cand,
+                        bx,
+                        q_start=follower.current_arm_target_q,
+                        end_at_unfold=True,
+                        placed_drop_xy=placed_drops_by_box.get(bx.label, ()),
+                        placed_max_top_z_m=placed_max_z_by_box.get(bx.label, 0.0),
+                    )
                     target_item = cand
                     target_box = bx
                     break
@@ -499,28 +580,49 @@ def main() -> int:
                     cam.stop_video_stream()
             motion_s = time.perf_counter() - t_mot0
 
-            # Settled verification at OBSERVE_POSE_Q (also serves as next cycle's perception!)
+            # A folded-back arm can hide a prior pick location from the D405.
+            # Only change viewpoint when an absent detection overlaps the robot mask.
             t_ver0 = time.perf_counter()
-            time.sleep(0.35)
-            meas_after_arm = follower.get_measurements()
-            q_after = np.array([float(meas_after_arm[JOINT_POSITION_KEYS[j]]) for j in ARM_JOINTS], dtype=np.float64)
-            t_vcap0 = time.perf_counter()
-            meas_after_cam = cam.get_measurements()
-            rgb_after = np.asarray(meas_after_cam[OVERHEAD_CAM], dtype=np.uint8)
-            dep_after = np.asarray(meas_after_cam[OVERHEAD_CAM_DEPTH], dtype=np.float32)
-            vcap_s = time.perf_counter() - t_vcap0
-            items_after, boxes_after, pstats_after = detect_items_and_boxes_rgbd_with_stats(
-                rgb_after,
-                dep_after,
-                ctrl.cal.camera,
-                sam3_client=ctrl.sam3_client,
-                box_prompts_by_key=box_prompts_by_key,
-                item_prompt_to_box=item_to_box,
-                require_sam3=True,
-                safety=ctrl.safety,
-                q_arm=q_after,
-            )
-            items_after, boxes_after = _merge_boxes_and_filter(items_after, boxes_after)
+            for at_retract in (True, False):
+                time.sleep(max(0.12, 0.35 * ctrl.motion_time_scale))
+                q_after = ctrl._read_q_arm(follower.get_measurements())
+                t_vcap0 = time.perf_counter()
+                meas_after_cam = cam.get_measurements()
+                rgb_after = np.asarray(meas_after_cam[OVERHEAD_CAM], dtype=np.uint8)
+                dep_after = np.asarray(meas_after_cam[OVERHEAD_CAM_DEPTH], dtype=np.float32)
+                vcap_s = time.perf_counter() - t_vcap0
+                items_after, boxes_after, pstats_after = detect_items_and_boxes_rgbd_with_stats(
+                    rgb_after, dep_after, ctrl.cal.camera,
+                    sam3_client=ctrl.sam3_client,
+                    box_prompts_by_key=box_prompts_by_key,
+                    item_prompt_to_box=item_to_box,
+                    require_sam3=True, safety=ctrl.safety, q_arm=q_after,
+                    fixed_table_z_m=fixed_table_z,
+                )
+                items_after, boxes_after = _merge_boxes_and_filter(items_after, boxes_after)
+                missing = [
+                    it for it in items if not any(
+                        np.linalg.norm(it.center_base[:2] - seen.center_base[:2]) < 0.06
+                        for seen in items_after
+                    )
+                ]
+                if not missing:
+                    break
+                height, width = dep_after.shape
+                mask = ctrl.safety.build_robot_mask(
+                    q_after, 1.0, ctrl.cal.camera.k_mat, ctrl.cal.camera.base_to_pixel,
+                    width, height, radius_pad_m=0.024,
+                )
+                if not any(_overlaps_robot_mask(it, mask) for it in missing):
+                    break
+                if not at_retract:
+                    raise RuntimeError("A previous item location remains occluded; placement is unverified")
+                q_cmd = follower.current_arm_target_q
+                print("[sort-live] Retract pose occludes a previous item; moving to verify.", flush=True)
+                ctrl.move_to_pose(
+                    dl, OBSERVE_POSE_Q, initial_q_cmd=q_cmd, label="verify_view",
+                    platform_z_m=target_item.table_z_m + ctrl.gravity_sag_z_m,
+                )
             verify_s = time.perf_counter() - t_ver0
             items_remaining = len(items_after)
 
@@ -532,6 +634,11 @@ def main() -> int:
             if removed:
                 items_sorted += 1
                 consecutive_misses = 0
+                placed_drops_by_box.setdefault(target_box.label, []).append(plan.drop_target_xy)
+                placed_max_z_by_box[target_box.label] = max(
+                    placed_max_z_by_box.get(target_box.label, 0.0),
+                    float(target_item.top_z_m),
+                )
             else:
                 consecutive_misses += 1
 
@@ -574,17 +681,24 @@ def main() -> int:
             cached_scan = (rgb_after, items_after, boxes_after, pstats_after, vcap_s)
 
         if moved_any and not args.no_return_start and not session_error:
-            print("[sort-live] All items sorted; returning arm once to initial pose...", flush=True)
+            print(
+                f"[sort-live] All items sorted; returning arm gently ({args.return_speed:.2f} rad/s) "
+                "to fixed safe park pose...",
+                flush=True,
+            )
             t_ret0 = time.perf_counter()
             if hasattr(cam, "start_video_stream"):
                 cam.start_video_stream()
             try:
                 ctrl.move_to_pose(
                     dl,
-                    q_initial,
+                    FINAL_PARK_POSE_Q,
                     grip_norm=1.0,
                     initial_q_cmd=follower.current_arm_target_q,
                     label="final_return_home",
+                    platform_z_m=target_item.table_z_m + ctrl.gravity_sag_z_m,
+                    max_joint_speed_rad_s=float(args.return_speed),
+                    min_duration_s=1.5,
                 )
                 rgb_end = cam.get_latest_rgb_fast()
                 if rgb_end is not None:
@@ -594,6 +708,9 @@ def main() -> int:
                 if hasattr(cam, "stop_video_stream"):
                     cam.stop_video_stream()
             final_return_s = time.perf_counter() - t_ret0
+    except RuntimeError as exc:
+        session_error = str(exc)
+        print(f"[sort-live] Session stopped: {exc}", flush=True)
     except KeyboardInterrupt:
         session_error = "KeyboardInterrupt"
     finally:
@@ -608,6 +725,13 @@ def main() -> int:
         report = {
             "session_tag": session_tag,
             "rules": rules,
+            "fixed_table_z_m": fixed_table_z,
+            "gravity_sag_z_m": gravity_sag_m,
+            "hard_tip_floor_m": round(float(ctrl.safety.table_z_m + ctrl.safety.tip_table_margin_m), 4),
+            "max_joint_speed_rad_s": float(args.max_joint_speed),
+            "return_speed_rad_s": float(args.return_speed),
+            "speed_scale": float(ctrl.motion_time_scale),
+            "grip_vel_mm_s": float(args.grip_vel_mm_s),
             "grip_max_lead_mm": float(args.grip_max_lead_mm),
             "gemini_runtime_intervention_s": 0.0,
             "hardware_init_s": round(hw_init_s, 4),
