@@ -12,7 +12,7 @@
 
 在 [render_video.py](../conveyor_sorting/cli/render_video.py) 中：
 - 仿真步长 `dt = 0.002s`，视频帧率 `fps = 30`，因此每经过 `frame_period = 1/30 s` 的**仿真时间**才会抽取并写入 1 帧视频（[render_video.py](../conveyor_sorting/cli/render_video.py)）。
-- 8 块饼干演示视频 [litearm_cookie_sorting.mp4](../outputs/litearm/litearm_cookie_sorting.mp4) 共渲染 **690 帧**，视频播放时长 `690 / 30 = 23.00s`，与物理仿真时长 `22.99s` 完全一致（即 `1x` 真实物理时间比例，右上角角标也标示为 `1x`）。
+- 8 块饼干演示视频 [litearm_cookie_sorting.mp4](../outputs/simulation/litearm/litearm_cookie_sorting.mp4) 共渲染 **690 帧**，视频播放时长 `690 / 30 = 23.00s`，与物理仿真时长 `22.99s` 完全一致（即 `1x` 真实物理时间比例，右上角角标也标示为 `1x`）。
 
 ---
 
@@ -75,7 +75,7 @@ Agent 的角色是**开发者身边的机器人工程与调参助手**，在控�
 2. **闭环诊断与代码迭代修复**
    - 遵循 Robotics 插件的分阶段验证与视频核查流程，运行 [stage_verify_litearm.py](../conveyor_sorting/cli/stage_verify_litearm.py) 与 [eval_litearm.py](../conveyor_sorting/cli/eval_litearm.py)；
    - 通过诊断日志与俯视图像排查异常（例如定位出 `robot_mask` 局部遮挡引发航向角跳变的问题，并补齐 `full_blob_min_area_px` 过滤使 `missed` 从 1 降为 0）；
-   - 查看渲染视频和采样拼图（如 [litearm_video_contact_sheet.png](../outputs/litearm/litearm_video_contact_sheet.png)），检查是否碰撞、过抓、叠放倾倒或 UI 遮挡。
+   - 查看渲染视频和采样拼图（如 [litearm_video_contact_sheet.png](../outputs/simulation/litearm/litearm_video_contact_sheet.png)），检查是否碰撞、过抓、叠放倾倒或 UI 遮挡。
 3. **自然语言驱动的参数修改与需求响应**
    - **参数级需求**（例如：“降低夹爪力度防压坏”、“先抓橘色”、“把两类盒对调”、“增大/减小采样周期”）：Agent 将自然语言映射为 [litearm_controller_params.yaml](../config/litearm_controller_params.yaml) 中的参数改动（或 `python -m conveyor_sorting.cli.eval_litearm --set` 覆写），依靠 `validate_controller_params()` 拦截危险值（如防撞带底高度限制），再自动运行仿真验证结果。
    - **代码/展示级需求**（例如：“增加饼干数量重新跑一轮，并把 Wrist Camera View 画面框调小至 1/2”）：Agent 修改场景批量、双层槽位上限及 [render_video.py](../conveyor_sorting/cli/render_video.py) 的 HUD 布局，并在项目的 Python 环境中完成回归验证与视频重渲染。

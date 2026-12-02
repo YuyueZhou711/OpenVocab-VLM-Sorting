@@ -51,7 +51,7 @@
 ## 3. 标定状态与工作台参数（2026-12-01 最新实测）
 
 - **手眼标定**：`hardware_config/d405/calib_extrinsics.json`（由 `handeye_eye_to_hand_TSAI_20261127_175137.json` 导入并补偿 D405 出厂内参 `fx=656.55, cy=361.04`，`p_base_cam = [-0.2069, 0.3135, 0.6718]`）。
-  - **2026-12-01 14:18 碰后复核**：静态桌面亚像素偏移 `~1.0 px (1.0 mm)`，实拍正运动学指尖重投影（`outputs/camera_setup/calib_bump_overlay.png`）与物理指尖误差 `< 1–2 mm`，**无需重标**。
+  - **2026-12-01 14:18 碰后复核**：静态桌面亚像素偏移 `~1.0 px (1.0 mm)`，实拍正运动学指尖重投影（`outputs/pretest/camera_setup/calib_bump_overlay.png`）与物理指尖误差 `< 1–2 mm`，**无需重标**。
   - 卷尺实测相机距桌面 `67.3 cm`，与 `67.18 - (-0.31) = 67.49 cm` 吻合至 `1.9 mm`。
 - **当前工作台（鼠标垫，已铺回）**：
   - 受控 2 mm 轻触双点实测鼠标垫表面物理高度：**`--fixed-table-z -0.0031`**（`-3.1 mm`，重复性 `0.16 mm`）；
@@ -80,7 +80,7 @@
    - 维护 `known_boxes`（防止满箱被漏检）、`placed_drops_by_box`、`placed_max_z_by_box` 及复拍缓存（除首轮外每轮 `SAM3=0.000s`）。
    - 遮挡检测 `_overlaps_robot_mask`：若 `retract_unfold` 遮住前序物体位置，自动切 `OBSERVE_POSE_Q` 复拍。
    - 整轮结束以 `--return-speed`（默认 `0.55 rad/s`）平稳回停 `FINAL_PARK_POSE_Q` 一次。
-   - 每次运行在 `outputs/sorting/<timestamp>/` 下保存前后标注图、关键帧拼接图、JSON 报告与 H.264 视频（如需给用户直观查看，可同步拷贝一份到 `/home/hzh/桌面/` 与 `/home/hzh/视频/`）。
+   - 每次运行在 `outputs/sam3_real/sorting/<timestamp>/` 下保存前后标注图、关键帧拼接图、JSON 报告与 H.264 视频（如需给用户直观查看，可同步拷贝一份到 `/home/hzh/桌面/` 与 `/home/hzh/视频/`）。
 
 3. **`tests/test_sim2real_adapter.py`**
    - 11 个单元测试全部通过，覆盖标定投影、FK/安全围栏、`end_at_unfold` 轨迹回放、以及 `test_partitioned_box_drop_slots_separate_items` 多槽位错位投放断言。

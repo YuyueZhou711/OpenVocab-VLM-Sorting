@@ -1,7 +1,11 @@
-# outputs/sorting/ 目录说明
+# outputs/sam3_real/sorting/ 目录说明
 
-`sort_items_boxes_live.py` 的实时分拣运行产物（`--out-dir` 默认写到这里）。2026-11-30
-整理的历史记录已随仓库提交；此后新生成的输出由 `.gitignore` 忽略，仅保留在本地。
+`sort_items_boxes_live.py` 的实时分拣运行产物。2026-12-02 从 `outputs/sorting/` 归档到
+此目录；脚本的 `--out-dir` 默认值仍是 `outputs/sorting`，后续运行请显式指定
+`--out-dir outputs/sam3_real/sorting`。2026-11-30 整理的历史记录已随仓库提交；此后新生成
+的输出由 `.gitignore` 忽略，仅保留在本地。
+
+注意：历史报告 JSON 中的 `outputs/sorting/...` 路径保持原样，仅作记录。
 
 ## 目录结构
 
