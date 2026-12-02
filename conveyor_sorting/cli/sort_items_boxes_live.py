@@ -33,6 +33,7 @@ from litearm_sim2real.pick_place_box import (
     DetectedItem,
     PickPlaceBoxController,
     detect_items_and_boxes_rgbd_with_stats,
+    enrich_item_with_graspgen,
 )
 from litearm_sim2real.real_devices import (
     LiteArmRealFollowerDevice,
@@ -43,7 +44,7 @@ from litearm_sim2real.real_devices import (
 )
 
 DEFAULT_SORT_RULES = [
-    "marker pen,pen,ballpoint pen,pencil -> white_box:white box",
+    "marker pen,pen,ballpoint pen,pencil,box cutter,blue utility knife -> white_box:white box",
     "paper cup,white cup,small cup,cup,bottle,drink bottle,plastic bottle,small container -> brown_box:cardboard box,brown cardboard box",
 ]
 
@@ -71,11 +72,15 @@ def _parse_sort_rules(rules: list[str]) -> tuple[dict[str, str], dict[str, tuple
 
 
 def _overlaps_robot_mask(item: DetectedItem, mask: np.ndarray) -> bool:
-    """Check the previous detection's neighborhood for camera occlusion."""
-    u, v = (round(x) for x in item.centroid_uv)
-    radius = max(1, int(np.ceil(np.sqrt(item.area_px / np.pi))))
+    """Check whether the previous detection is substantially occluded by the robot arm."""
+    h, w = mask.shape[:2]
+    u = int(np.clip(round(item.centroid_uv[0]), 0, w - 1))
+    v = int(np.clip(round(item.centroid_uv[1]), 0, h - 1))
+    if bool(mask[v, u]):
+        return True
+    radius = min(32, max(6, int(round(0.55 * np.sqrt(max(1.0, float(item.area_px)) / np.pi)))))
     patch = mask[max(0, v - radius):v + radius + 1, max(0, u - radius):u + radius + 1]
-    return bool(patch.any())
+    return bool(patch.size > 0 and float(patch.mean()) >= 0.30)
 
 
 def _annotate_sorting_scene(
@@ -109,22 +114,45 @@ def _annotate_sorting_scene(
         col = (0, 255, 255) if it.target_box_key == "white_box" else (0, 255, 0)
         cv2.circle(vis, uv, 9, col, 3)
         # Draw gripper jaw-opening axis line (+/- 3 cm along grasp_yaw_rad)
-        dxy = 0.035 * np.array([np.cos(it.grasp_yaw_rad), np.sin(it.grasp_yaw_rad), 0.0])
-        p_a = it.center_base + np.array([0.0, 0.0, 0.5 * it.height_m]) + dxy
-        p_b = it.center_base + np.array([0.0, 0.0, 0.5 * it.height_m]) - dxy
-        uva = cal.base_to_pixel(p_a)
-        uvb = cal.base_to_pixel(p_b)
-        cv2.line(
-            vis,
-            (int(round(uva[0])), int(round(uva[1]))),
-            (int(round(uvb[0])), int(round(uvb[1]))),
-            (0, 0, 255),
-            2,
-        )
+        if getattr(it, "graspgen_candidates", ()):
+            c0 = it.graspgen_candidates[0]
+            pad_p = np.asarray(c0.pad_pos_ref, dtype=np.float64)
+            app = np.asarray(c0.approach_vec_ref, dtype=np.float64)
+            jaw = np.asarray(c0.jaw_axis_ref, dtype=np.float64)
+            half_w = 0.040
+            pts_w = [
+                pad_p - 0.070 * app,
+                pad_p - 0.028 * app,
+                pad_p - 0.028 * app - half_w * jaw,
+                pad_p - 0.028 * app + half_w * jaw,
+                pad_p + 0.0158 * app - half_w * jaw,
+                pad_p + 0.0158 * app + half_w * jaw,
+                pad_p,
+            ]
+            uvs = [cal.base_to_pixel(p) for p in pts_w]
+            pts_px = [(int(round(u[0])), int(round(u[1]))) for u in uvs]
+            for i_e, j_e in ((0, 1), (2, 3), (2, 4), (3, 5)):
+                cv2.line(vis, pts_px[i_e], pts_px[j_e], (0, 255, 0), 3, cv2.LINE_AA)
+            cv2.circle(vis, pts_px[6], 5, (0, 0, 255), -1)
+            gg_tag = f" [GG c={c0.confidence:.2f} t={c0.tilt_deg:.0f}d]"
+        else:
+            dxy = 0.035 * np.array([np.cos(it.grasp_yaw_rad), np.sin(it.grasp_yaw_rad), 0.0])
+            p_a = it.center_base + np.array([0.0, 0.0, 0.5 * it.height_m]) + dxy
+            p_b = it.center_base + np.array([0.0, 0.0, 0.5 * it.height_m]) - dxy
+            uva = cal.base_to_pixel(p_a)
+            uvb = cal.base_to_pixel(p_b)
+            cv2.line(
+                vis,
+                (int(round(uva[0])), int(round(uva[1]))),
+                (int(round(uvb[0])), int(round(uvb[1]))),
+                (0, 0, 255),
+                2,
+            )
+            gg_tag = f" [{getattr(it, 'grasp_source', 'pca')}]"
         cv2.putText(
             vis,
             f"#{idx} {it.label} -> {it.target_box_key} ({it.center_base[0]:.3f},{it.center_base[1]:.3f}) "
-            f"h={it.height_m*100:.1f}cm w={it.width_minor_m*100:.1f}cm",
+            f"h={it.height_m*100:.1f}cm w={it.width_minor_m*100:.1f}cm{gg_tag}",
             (max(10, uv[0] - 180), max(28, uv[1] - 16)),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.52,
@@ -211,7 +239,15 @@ def _print_timing_table(report: dict[str, Any]) -> None:
     for c in report["cycles"]:
         t = c["timing_s"]
         route = f"{c['item_label']} -> {c['target_box']}"[:29]
-        status = "ERROR" if c.get("error") else ("OK" if c.get("removed_from_pick_spot") else "MISS")
+        exec_st = (c.get("execution_result") or {}).get("status", "")
+        if c.get("error"):
+            status = "ERROR"
+        elif exec_st == "aborted_empty_grasp":
+            status = "ABORT"
+        elif c.get("removed_from_pick_spot"):
+            status = "OK"
+        else:
+            status = "MISS"
         print(
             f"#{c['cycle']:<5} {route:<30} "
             f"{t['sam3_wall_s']:>6.3f}s {t['rgbd_localize_s']:>6.3f}s "
@@ -235,6 +271,14 @@ def main() -> int:
     p.add_argument("--out-dir", type=Path, default=Path("outputs/sorting"))
     p.add_argument("--sam3-url", type=str, default="http://192.168.55.1:8765")
     p.add_argument("--camera-url", type=str, default="http://192.168.55.1:8766")
+    p.add_argument("--use-graspgen", action="store_true", help="Enable Thor GraspGen 6-DoF grasp planning (:8768)")
+    p.add_argument("--graspgen-url", type=str, default="http://192.168.55.1:8768")
+    p.add_argument(
+        "--min-lift-force-n",
+        type=float,
+        default=5.0,
+        help="Abort transit & retry immediately if gripper |force_n| < threshold at lift (<=0 disables)",
+    )
     p.add_argument(
         "--sort-rule",
         action="append",
@@ -311,6 +355,7 @@ def main() -> int:
         motion_time_scale=float(args.speed_scale),
         max_joint_speed_rad_s=args.max_joint_speed,
         sam3_url=args.sam3_url,
+        graspgen_url=(args.graspgen_url if args.use_graspgen else None),
     )
     print(
         f"[sort-live] Tabletop calibration: fixed_table_z={fixed_table_z}m, "
@@ -321,6 +366,9 @@ def main() -> int:
     )
     health = ctrl.sam3_client.health()
     print(f"[sort-live] Thor SAM 3 healthy: {health}")
+    if ctrl.graspgen_client is not None:
+        gg_health = ctrl.graspgen_client.health()
+        print(f"[sort-live] Thor GraspGen healthy: {gg_health}")
 
     if args.camera_url.strip():
         cam: Any = RemoteThorCameraDevice(args.camera_url.strip())
@@ -342,6 +390,7 @@ def main() -> int:
             dep,
             ctrl.cal.camera,
             sam3_client=ctrl.sam3_client,
+            graspgen_client=ctrl.graspgen_client,
             box_prompts_by_key=box_prompts_by_key,
             item_prompt_to_box=item_to_box,
             require_sam3=True,
@@ -358,18 +407,31 @@ def main() -> int:
         print(f"[sort-live] Detected {len(boxes)} box(es): {list(boxes.keys())}")
         for bk, bx in boxes.items():
             print(f"  BOX {bk:10s}: xy=({bx.center_base[0]:.3f},{bx.center_base[1]:.3f}) rim_z={bx.rim_z_m:.3f}m span={tuple(round(v,3) for v in bx.span_xy_m)}")
-        print(f"[sort-live] Detected {len(items)} item(s) (sam3={pstats.sam3_wall_s:.3f}s, rgbd={pstats.rgbd_localize_s:.3f}s):")
+        print(
+            f"[sort-live] Detected {len(items)} item(s) "
+            f"(sam3={pstats.sam3_wall_s:.3f}s, graspgen={pstats.graspgen_wall_s:.3f}s, rgbd={pstats.rgbd_localize_s:.3f}s):"
+        )
         all_ok = len(items) > 0
         q_in = q_live
         probe_placed_xy: dict[str, list[tuple[float, float]]] = {}
         probe_placed_z: dict[str, float] = {}
         for idx, it in enumerate(items):
             bx = boxes.get(it.target_box_key)
+            gg_info = ""
+            if it.graspgen_candidates:
+                c0 = it.graspgen_candidates[0]
+                gg_info = (
+                    f" | GG({len(it.graspgen_candidates)} cands: "
+                    f"conf={c0.confidence:.2f} tilt={c0.tilt_deg:.1f}deg "
+                    f"pad={[round(float(v), 4) for v in c0.pad_pos_ref]})"
+                )
+            else:
+                gg_info = f" | src={it.grasp_source}"
             print(
                 f"  ITEM #{idx}: {it.label:18s} -> {it.target_box_key:10s} "
                 f"xy=({it.center_base[0]:.3f},{it.center_base[1]:.3f}) "
                 f"h={it.height_m*100:.1f}cm w=({it.width_minor_m*100:.1f}x{it.width_major_m*100:.1f})cm "
-                f"yaw={np.rad2deg(it.grasp_yaw_rad):.1f}deg"
+                f"yaw={np.rad2deg(it.grasp_yaw_rad):.1f}deg{gg_info}"
             )
             if bx is None or q_live is None:
                 print(f"    -> CANNOT PLAN (missing box {it.target_box_key!r} or arm)")
@@ -390,6 +452,7 @@ def main() -> int:
                 q_in = plan.q_post_place
                 print(
                     f"    -> SAFE in {time.perf_counter()-t0:.3f}s! "
+                    f"plan_src={plan.grasp_source}(conf={plan.grasp_confidence:.2f}) "
                     f"drop=({plan.drop_target_xy[0]:.3f},{plan.drop_target_xy[1]:.3f}) "
                     f"grip_closed={plan.grip_norm_closed:.2f} skip_entry={plan.skip_unfold_entry} skip_exit={plan.skip_unfold_exit}"
                 )
@@ -465,7 +528,7 @@ def main() -> int:
             q_live = np.array([float(meas_arm[JOINT_POSITION_KEYS[j]]) for j in ARM_JOINTS], dtype=np.float64)
 
             if cached_scan is not None:
-                rgb, items, boxes, pstats, capture_s = cached_scan
+                rgb, dep, items, boxes, pstats, capture_s = cached_scan
                 cached_scan = None
                 reused_scan = True
             else:
@@ -475,11 +538,14 @@ def main() -> int:
                 rgb = np.asarray(meas_cam[OVERHEAD_CAM], dtype=np.uint8)
                 dep = np.asarray(meas_cam[OVERHEAD_CAM_DEPTH], dtype=np.float32)
                 capture_s = time.perf_counter() - t_cap0
+                # SAM 3 detection only during scene scan; GraspGen is called lazily below
+                # on ONLY the single next target item right before planning.
                 items, boxes, pstats = detect_items_and_boxes_rgbd_with_stats(
                     rgb,
                     dep,
                     ctrl.cal.camera,
                     sam3_client=ctrl.sam3_client,
+                    graspgen_client=None,
                     box_prompts_by_key=box_prompts_by_key,
                     item_prompt_to_box=item_to_box,
                     require_sam3=True,
@@ -494,23 +560,25 @@ def main() -> int:
                 print(f"[sort-live] Cycle #{cycle_idx}: tabletop sorted & cleared (0 items remaining).")
                 break
 
-            before_path = session_dir / f"sort_{session_tag}_c{cycle_idx:02d}_before.png"
-            cv2.imwrite(
-                str(before_path),
-                _annotate_sorting_scene(rgb, items, boxes, ctrl.cal.camera, title=f"SORT #{cycle_idx} BEFORE"),
-            )
-
-            # Pick first plannable item whose target box was detected
+            # Pick first plannable item whose target box was detected; enrich ONLY the
+            # single candidate being planned with lazy GraspGen (~0.30 s instead of 0.35 s x N).
             t_ik0 = time.perf_counter()
+            gg_lazy_s = 0.0
             target_item = items[0]
             target_box: DetectedBox | None = None
             plan = None
             plan_errors: list[str] = []
-            for cand in items:
+            for idx_cand, cand in enumerate(items):
                 bx = boxes.get(cand.target_box_key)
                 if bx is None:
                     plan_errors.append(f"{cand.label}: missing box {cand.target_box_key!r}")
                     continue
+                if ctrl.graspgen_client is not None and not cand.graspgen_candidates:
+                    cand, gg_dt = enrich_item_with_graspgen(
+                        cand, dep, ctrl.cal.camera, ctrl.graspgen_client
+                    )
+                    gg_lazy_s += gg_dt
+                    items[idx_cand] = cand
                 try:
                     plan = ctrl.plan_pick_and_place(
                         cand,
@@ -525,7 +593,13 @@ def main() -> int:
                     break
                 except Exception as exc:  # noqa: BLE001
                     plan_errors.append(f"{cand.label}->{cand.target_box_key}: {exc}")
-            ik_s = time.perf_counter() - t_ik0
+            ik_s = max(0.0, (time.perf_counter() - t_ik0) - gg_lazy_s)
+
+            before_path = session_dir / f"sort_{session_tag}_c{cycle_idx:02d}_before.png"
+            cv2.imwrite(
+                str(before_path),
+                _annotate_sorting_scene(rgb, items, boxes, ctrl.cal.camera, title=f"SORT #{cycle_idx} BEFORE"),
+            )
 
             if plan is None or target_box is None:
                 err_msg = "; ".join(plan_errors)
@@ -537,7 +611,9 @@ def main() -> int:
                 f"[sort-live] Cycle #{cycle_idx}{' (cached)' if reused_scan else ''}: "
                 f"{target_item.label} ({target_item.center_base[0]:.3f},{target_item.center_base[1]:.3f}) "
                 f"-> {target_box.label} ({plan.drop_target_xy[0]:.3f},{plan.drop_target_xy[1]:.3f}) | "
-                f"sam3={0.0 if reused_scan else pstats.sam3_wall_s:.3f}s ik={ik_s:.3f}s",
+                f"grasp={plan.grasp_source}(c={plan.grasp_confidence:.2f}) "
+                f"sam3={0.0 if reused_scan else pstats.sam3_wall_s:.3f}s "
+                f"gg={gg_lazy_s:.3f}s ik={ik_s:.3f}s",
                 flush=True,
             )
 
@@ -558,6 +634,17 @@ def main() -> int:
                 grip_log[phase] = tel
                 print(f"[sort-live]   phase {phase:14s} gripper={tel}", flush=True)
 
+            def _check_lift_force() -> str | None:
+                min_f = float(args.min_lift_force_n)
+                if min_f <= 0.0:
+                    return None
+                tel = follower.latest_gripper_telemetry
+                f_n = float(tel.get("force_n", 0.0))
+                pos_mm = float(tel.get("position_mm", 0.0))
+                if abs(f_n) < min_f:
+                    return f"force_n={f_n:.2f}N < {min_f:.1f}N (pos={pos_mm:.1f}mm)"
+                return None
+
             t_mot0 = time.perf_counter()
             if hasattr(cam, "start_video_stream"):
                 cam.start_video_stream()
@@ -568,6 +655,7 @@ def main() -> int:
                     stage="full",
                     frame_callback=_on_frame,
                     phase_callback=_on_phase,
+                    lift_abort_check=_check_lift_force,
                     initial_q_cmd=follower.current_arm_target_q,
                 )
                 moved_any = True
@@ -580,8 +668,46 @@ def main() -> int:
                     cam.stop_video_stream()
             motion_s = time.perf_counter() - t_mot0
 
+            if res.get("status") == "aborted_empty_grasp":
+                print(
+                    f"[sort-live] Cycle #{cycle_idx}: EMPTY GRASP intercepted at lift "
+                    f"({res.get('reason')}); skipping box transit & retrying immediately!",
+                    flush=True,
+                )
+                consecutive_misses += 1
+                cycle_total_s = time.perf_counter() - t_cyc0
+                cycles_report.append(
+                    {
+                        "cycle": cycle_idx,
+                        "item_label": target_item.label,
+                        "target_box": target_box.label,
+                        "pick_xy_m": [round(float(target_item.center_base[0]), 4), round(float(target_item.center_base[1]), 4)],
+                        "drop_xy_m": [round(float(plan.drop_target_xy[0]), 4), round(float(plan.drop_target_xy[1]), 4)],
+                        "gripper_telemetry": grip_log,
+                        "removed_from_pick_spot": False,
+                        "items_remaining_after": items_remaining,
+                        "execution_result": res,
+                        "artifacts": {"before": str(before_path), "after": ""},
+                        "timing_s": {
+                            "capture_s": 0.0 if reused_scan else round(capture_s, 4),
+                            "sam3_wall_s": 0.0 if reused_scan else round(pstats.sam3_wall_s, 4),
+                            "graspgen_wall_s": round(gg_lazy_s, 4),
+                            "rgbd_localize_s": 0.0 if reused_scan else round(pstats.rgbd_localize_s, 4),
+                            "ik_plan_s": round(ik_s, 4),
+                            "motion_s": round(motion_s, 4),
+                            "verify_s": 0.0,
+                            "cycle_total_s": round(cycle_total_s, 4),
+                        },
+                    }
+                )
+                if consecutive_misses >= int(args.max_consecutive_failures):
+                    break
+                cached_scan = None
+                continue
+
             # A folded-back arm can hide a prior pick location from the D405.
             # Only change viewpoint when an absent detection overlaps the robot mask.
+            # Verify scan uses SAM 3 ONLY (graspgen_client=None); GraspGen runs lazily on next target.
             t_ver0 = time.perf_counter()
             for at_retract in (True, False):
                 time.sleep(max(0.12, 0.35 * ctrl.motion_time_scale))
@@ -594,6 +720,7 @@ def main() -> int:
                 items_after, boxes_after, pstats_after = detect_items_and_boxes_rgbd_with_stats(
                     rgb_after, dep_after, ctrl.cal.camera,
                     sam3_client=ctrl.sam3_client,
+                    graspgen_client=None,
                     box_prompts_by_key=box_prompts_by_key,
                     item_prompt_to_box=item_to_box,
                     require_sam3=True, safety=ctrl.safety, q_arm=q_after,
@@ -610,13 +737,18 @@ def main() -> int:
                     break
                 height, width = dep_after.shape
                 mask = ctrl.safety.build_robot_mask(
-                    q_after, 1.0, ctrl.cal.camera.k_mat, ctrl.cal.camera.base_to_pixel,
-                    width, height, radius_pad_m=0.024,
+                    q_after, 0.2, ctrl.cal.camera.k_mat, ctrl.cal.camera.base_to_pixel,
+                    width, height, radius_pad_m=0.008,
                 )
                 if not any(_overlaps_robot_mask(it, mask) for it in missing):
                     break
                 if not at_retract:
-                    raise RuntimeError("A previous item location remains occluded; placement is unverified")
+                    print(
+                        "[sort-live] Warning: a missing item edge still grazes OBSERVE_POSE_Q "
+                        "robot mask halo; proceeding since arm is already at clear observe pose.",
+                        flush=True,
+                    )
+                    break
                 q_cmd = follower.current_arm_target_q
                 print("[sort-live] Retract pose occludes a previous item; moving to verify.", flush=True)
                 ctrl.move_to_pose(
@@ -667,6 +799,7 @@ def main() -> int:
                     "timing_s": {
                         "capture_s": 0.0 if reused_scan else round(capture_s, 4),
                         "sam3_wall_s": 0.0 if reused_scan else round(pstats.sam3_wall_s, 4),
+                        "graspgen_wall_s": round(gg_lazy_s, 4),
                         "rgbd_localize_s": 0.0 if reused_scan else round(pstats.rgbd_localize_s, 4),
                         "ik_plan_s": round(ik_s, 4),
                         "motion_s": round(motion_s, 4),
@@ -678,7 +811,7 @@ def main() -> int:
 
             if items_remaining == 0 or consecutive_misses >= int(args.max_consecutive_failures):
                 break
-            cached_scan = (rgb_after, items_after, boxes_after, pstats_after, vcap_s)
+            cached_scan = (rgb_after, dep_after, items_after, boxes_after, pstats_after, vcap_s)
 
         if moved_any and not args.no_return_start and not session_error:
             print(

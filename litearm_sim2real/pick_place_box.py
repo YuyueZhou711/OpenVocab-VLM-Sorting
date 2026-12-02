@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import time
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
@@ -26,6 +26,7 @@ from litearm_sim2real.constants import (
 from litearm_sim2real.safety import LiteArmSafetyAndIk
 
 if TYPE_CHECKING:
+    from conveyor_sorting.perception.graspgen_client import GraspGenRemoteClient, LiteGripGraspCandidate
     from conveyor_sorting.perception.sam3_client import SAM3RemoteClient
 
 
@@ -45,6 +46,9 @@ class DetectedItem:
     label: str
     score: float
     target_box_key: str = ""
+    graspgen_candidates: tuple[Any, ...] = ()
+    grasp_source: str = "pca"
+    mask_bool: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -68,6 +72,7 @@ class PerceptionStats:
     sam3_server_timing_ms: dict[str, float] = field(default_factory=dict)
     sam3_detections_raw: int = 0
     sam3_error: str = ""
+    graspgen_wall_s: float = 0.0
     rgbd_localize_s: float = 0.0
     total_s: float = 0.0
 
@@ -101,6 +106,8 @@ class PickPlacePlan:
     skip_unfold_entry: bool = False
     skip_unfold_exit: bool = False
     end_at_unfold: bool = False
+    grasp_source: str = "pca"
+    grasp_confidence: float = 0.0
 
 
 def _smoothstep_cos(u: float) -> float:
@@ -483,6 +490,147 @@ def detect_items_and_box_rgbd_with_stats(
     return items, box, stats_out
 
 
+def enrich_item_with_graspgen(
+    item: DetectedItem,
+    depth_m: np.ndarray,
+    cal: CameraCalibration,
+    graspgen_client: GraspGenRemoteClient,
+    *,
+    graspgen_max_tilt_deg: float = 22.0,
+    graspgen_min_confidence: float = 0.25,
+    tall_bottle_max_tilt_deg: float = 8.0,
+    tall_bottle_max_xy_offset_m: float = 0.018,
+) -> tuple[DetectedItem, float]:
+    """Queries Thor GraspGen lazily for a single `DetectedItem` and attaches ranked LiteGrip candidates.
+
+    For tall standing bottles (``height_m >= 0.125 m``), computes the 3D bottle-cap center
+    from the top 2.5 cm of the point cloud and prioritizes strictly near-vertical grasps
+    (``tilt <= 8 deg``) tightly centered on the cap/neck collar (``<= 1.8 cm``).
+    """
+    if item.mask_bool is None:
+        return item, 0.0
+
+    from conveyor_sorting.perception.graspgen_client import (
+        backproject_masked_points,
+        convert_graspgen_to_litegrip,
+    )
+
+    t_base_cam = np.eye(4, dtype=np.float64)
+    t_base_cam[:3, :3] = cal.r_base_cam
+    t_base_cam[:3, 3] = cal.p_base_cam
+
+    t0 = time.perf_counter()
+    try:
+        pts_cam = backproject_masked_points(depth_m, item.mask_bool, cal.k_mat, max_points=2048)
+        if len(pts_cam) < 24:
+            return replace(item, grasp_source="pca_fallback"), time.perf_counter() - t0
+
+        pts_base_all = (pts_cam @ t_base_cam[:3, :3].T) + t_base_cam[:3, 3]
+        if item.height_m >= 0.032:
+            above = (pts_base_all[:, 2] - item.table_z_m) >= 0.004
+            if int(np.count_nonzero(above)) >= 24:
+                pts_cam = pts_cam[above]
+                pts_base_obj = pts_base_all[above]
+            else:
+                pts_base_obj = pts_base_all
+        else:
+            pts_base_obj = pts_base_all
+
+        gg_resp = graspgen_client.predict_from_points(
+            pts_cam,
+            num_grasps=200,
+            topk_num_grasps=200,
+            grasp_threshold=float(graspgen_min_confidence),
+            filter_collisions=False,
+        )
+        wall_s = time.perf_counter() - t0
+
+        min_pad_z = item.table_z_m + (TIP_TCP_OFFSET_Z_M - PAD_TCP_OFFSET_Z_M) + 0.0020
+        max_pad_z = max(min_pad_z + 0.006, item.table_z_m + item.height_m + 0.004)
+        cx, cy = float(item.center_base[0]), float(item.center_base[1])
+
+        if item.height_m >= 0.125:
+            # Tall standing bottle: anchor onto top-2.5 cm cap/collar 3D center and prefer <= 8 deg verticality
+            top_z_pc = float(np.percentile(pts_base_obj[:, 2], 96))
+            cap_pts = pts_base_obj[pts_base_obj[:, 2] >= (top_z_pc - 0.025)]
+            if len(cap_pts) >= 12:
+                cap_xy = (
+                    float(np.median(cap_pts[:, 0])),
+                    float(np.median(cap_pts[:, 1])),
+                )
+            else:
+                cap_xy = (cx, cy)
+
+            adapted = convert_graspgen_to_litegrip(
+                gg_resp.grasps_cam,
+                gg_resp.confidences,
+                t_base_cam,
+                convention="pad_tcp",
+                support_z_m=item.table_z_m,
+                min_tip_clearance_m=0.0015,
+                max_tilt_deg=float(tall_bottle_max_tilt_deg),
+                min_confidence=float(graspgen_min_confidence),
+                expected_center_xy=cap_xy,
+                max_xy_offset_m=float(tall_bottle_max_xy_offset_m),
+                object_points_ref=pts_base_obj,
+                max_jaw_width_m=0.076,
+                clamp_pad_z_min_m=min_pad_z,
+                clamp_pad_z_max_m=max_pad_z,
+                verticality_weight=0.45,
+                center_weight=0.45,
+                max_candidates=12,
+            )
+            if not adapted:
+                # Secondary fallback up to 14 deg if stochastic sampling missed <= 8 deg
+                adapted = convert_graspgen_to_litegrip(
+                    gg_resp.grasps_cam,
+                    gg_resp.confidences,
+                    t_base_cam,
+                    convention="pad_tcp",
+                    support_z_m=item.table_z_m,
+                    min_tip_clearance_m=0.0015,
+                    max_tilt_deg=max(14.0, float(tall_bottle_max_tilt_deg)),
+                    min_confidence=float(graspgen_min_confidence),
+                    expected_center_xy=cap_xy,
+                    max_xy_offset_m=max(0.022, float(tall_bottle_max_xy_offset_m)),
+                    object_points_ref=pts_base_obj,
+                    max_jaw_width_m=0.076,
+                    clamp_pad_z_min_m=min_pad_z,
+                    clamp_pad_z_max_m=max_pad_z,
+                    verticality_weight=0.45,
+                    center_weight=0.45,
+                    max_candidates=12,
+                )
+        else:
+            adapted = convert_graspgen_to_litegrip(
+                gg_resp.grasps_cam,
+                gg_resp.confidences,
+                t_base_cam,
+                convention="pad_tcp",
+                support_z_m=item.table_z_m,
+                min_tip_clearance_m=0.0015,
+                max_tilt_deg=float(graspgen_max_tilt_deg),
+                min_confidence=float(graspgen_min_confidence),
+                expected_center_xy=(cx, cy),
+                max_xy_offset_m=min(0.038, max(0.022, 0.40 * item.width_major_m)),
+                object_points_ref=pts_base_obj,
+                max_jaw_width_m=0.076,
+                clamp_pad_z_min_m=min_pad_z,
+                clamp_pad_z_max_m=max_pad_z,
+                max_candidates=12,
+            )
+
+        if adapted:
+            return replace(item, graspgen_candidates=tuple(adapted), grasp_source="graspgen"), wall_s
+        return replace(item, graspgen_candidates=(), grasp_source="pca_fallback"), wall_s
+    except Exception as exc:  # noqa: BLE001
+        return replace(
+            item,
+            graspgen_candidates=(),
+            grasp_source=f"pca_fallback({exc.__class__.__name__})",
+        ), time.perf_counter() - t0
+
+
 def detect_items_and_boxes_rgbd_with_stats(
     rgb: np.ndarray,
     depth_m: np.ndarray,
@@ -500,6 +648,9 @@ def detect_items_and_boxes_rgbd_with_stats(
     roi_base_xy: tuple[float, float, float, float] = (-0.48, 0.12, 0.06, 0.58),
     min_item_height_m: float = -0.005,
     max_item_height_m: float = 0.22,
+    graspgen_client: GraspGenRemoteClient | None = None,
+    graspgen_max_tilt_deg: float = 22.0,
+    graspgen_min_confidence: float = 0.25,
 ) -> tuple[list[DetectedItem], dict[str, DetectedBox], PerceptionStats]:
     """Multi-box semantic sorting perception: detects named drop boxes and routes items."""
     t_total0 = time.perf_counter()
@@ -636,6 +787,10 @@ def detect_items_and_boxes_rgbd_with_stats(
             break
 
     # 2. Measure every SAM 3 item mask (including slim/transparent pens via ray-plane PCA!)
+    graspgen_wall_s = 0.0
+    t_base_cam = np.eye(4, dtype=np.float64)
+    t_base_cam[:3, :3] = cal.r_base_cam
+    t_base_cam[:3, 3] = cal.p_base_cam
     items: list[DetectedItem] = []
     for imask, ilabel, target_bkey, iscore in sam3_item_masks:
         m_valid = imask & in_roi
@@ -715,22 +870,32 @@ def detect_items_and_boxes_rgbd_with_stats(
         minor_axis = vt[1] if span0 >= span1 else vt[0]
         jaw_yaw = float(np.arctan2(minor_axis[1], minor_axis[0]))
 
-        items.append(
-            DetectedItem(
-                center_base=np.array([cx, cy, local_z_tbl], dtype=np.float64),
-                table_z_m=local_z_tbl,
-                top_z_m=local_z_tbl + eff_h,
-                height_m=eff_h,
-                width_minor_m=minor_w,
-                width_major_m=major_w,
-                grasp_yaw_rad=jaw_yaw,
-                centroid_uv=(u_c, v_c),
-                area_px=area,
-                label=ilabel,
-                score=iscore,
-                target_box_key=target_bkey,
-            )
+        det_item = DetectedItem(
+            center_base=np.array([cx, cy, local_z_tbl], dtype=np.float64),
+            table_z_m=local_z_tbl,
+            top_z_m=local_z_tbl + eff_h,
+            height_m=eff_h,
+            width_minor_m=minor_w,
+            width_major_m=major_w,
+            grasp_yaw_rad=jaw_yaw,
+            centroid_uv=(u_c, v_c),
+            area_px=area,
+            label=ilabel,
+            score=iscore,
+            target_box_key=target_bkey,
+            mask_bool=m_valid.copy(),
         )
+        if graspgen_client is not None:
+            det_item, gg_dt = enrich_item_with_graspgen(
+                det_item,
+                depth_m,
+                cal,
+                graspgen_client,
+                graspgen_max_tilt_deg=graspgen_max_tilt_deg,
+                graspgen_min_confidence=graspgen_min_confidence,
+            )
+            graspgen_wall_s += gg_dt
+        items.append(det_item)
 
     items.sort(key=lambda x: (-x.score, -x.area_px))
     total_s = time.perf_counter() - t_total0
@@ -740,7 +905,8 @@ def detect_items_and_boxes_rgbd_with_stats(
         sam3_server_timing_ms=sam3_server_timing_ms,
         sam3_detections_raw=sam3_raw_count,
         sam3_error=sam3_error,
-        rgbd_localize_s=round(max(0.0, total_s - sam3_wall_s), 4),
+        graspgen_wall_s=round(graspgen_wall_s, 4),
+        rgbd_localize_s=round(max(0.0, total_s - sam3_wall_s - graspgen_wall_s), 4),
         total_s=round(total_s, 4),
     )
     return items, boxes, stats_out
@@ -798,6 +964,7 @@ class PickPlaceBoxController:
         dt_s: float = CONTROL_PERIOD_S,
         max_joint_speed_rad_s: float = 0.65,
         sam3_url: str | None = None,
+        graspgen_url: str | None = None,
         box_xy_override: tuple[float, float] | None = None,
         box_rim_z_override: float | None = None,
     ) -> None:
@@ -823,6 +990,11 @@ class PickPlaceBoxController:
             from conveyor_sorting.perception.sam3_client import SAM3RemoteClient
 
             self.sam3_client = SAM3RemoteClient(sam3_url, encode_fmt="jpeg", timeout_s=15.0)
+        self.graspgen_client = None
+        if graspgen_url:
+            from conveyor_sorting.perception.graspgen_client import GraspGenRemoteClient
+
+            self.graspgen_client = GraspGenRemoteClient(graspgen_url, timeout_s=20.0)
         self._last_meas: Mapping[str, Any] = {}
         self._last_q_cmd: np.ndarray | None = None
         self._frame_cb: Any = None
@@ -981,6 +1153,74 @@ class PickPlaceBoxController:
                 return best_q
         raise RuntimeError(f"No valid top-down IK found for target {np.round(pos, 4).tolist()}")
 
+    def _solve_graspgen_pick_waypoints(
+        self,
+        item: DetectedItem,
+        box: DetectedBox,
+        *,
+        q_unfold: np.ndarray,
+        z_tbl_cmd: float,
+        z_lift_base: float,
+        sag_z: float,
+        pre_retreat_m: float = 0.095,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float] | None:
+        """Tries GraspGen 6-DoF SE(3) candidates against LiteArmSafetyAndIk + box-rim clearance."""
+        if not item.graspgen_candidates:
+            return None
+
+        min_pad_z = z_tbl_cmd + (TIP_TCP_OFFSET_Z_M - PAD_TCP_OFFSET_Z_M) + 0.0020
+        for cand in item.graspgen_candidates:
+            p_pick = np.asarray(cand.pad_pos_ref, dtype=np.float64).copy()
+            p_pick[2] = max(min_pad_z, float(p_pick[2]) + float(sag_z))
+            if item.height_m >= 0.125:
+                # On tall standing bottles (where overhead D405 only sees the top cap/shoulder),
+                # seat the 31.6 mm LiteGrip pads at least 2.2 cm below cap top for full collar
+                # engagement and comfortable box-rim clearance during transit.
+                p_pick[2] = min(p_pick[2], float(item.top_z_m) - 0.022 + float(sag_z))
+            # Scale lift height dynamically to the ACTUAL GraspGen grasp height so hanging
+            # bottom of tall objects ALWAYS clears the drop box rim safely.
+            actual_hang = max(0.03, float(p_pick[2]) - z_tbl_cmd)
+            z_lift_eff = max(
+                float(z_lift_base),
+                float(box.rim_z_m) + actual_hang + 0.045 + float(sag_z),
+            )
+            approach = np.asarray(cand.approach_vec_ref, dtype=np.float64)
+            p_pre = p_pick - float(pre_retreat_m) * approach
+            p_pre[2] = max(float(p_pre[2]), p_pick[2] + 0.075, float(item.top_z_m) + 0.045 + sag_z)
+
+            best_sol = None
+            best_cost = float("inf")
+            for rot_pad in (cand.rot_ref_0, cand.rot_ref_1):
+                try:
+                    q_pre = self.safety.solve_se3_ik(
+                        p_pre, rot_pad, q_seed=q_unfold, q_posture=q_unfold, site="pad_tcp", max_iters=80
+                    )
+                    q_pick = self.safety.solve_se3_ik(
+                        p_pick, rot_pad, q_seed=q_pre, q_posture=q_pre, site="pad_tcp", max_iters=80
+                    )
+                    if self.safety.check_path_safe(q_pre, q_pick, steps=16, gripper_norm=1.0) is not None:
+                        continue
+                    r_pre = self.safety.fk_pad_tcp(q_pre)[:3, :3]
+                    yaw_locked = float(np.arctan2(r_pre[1, 1], r_pre[0, 1]))
+                    q_lift = self._solve_topdown_reach(
+                        np.array([p_pick[0], p_pick[1], z_lift_eff]),
+                        preferred_yaw_rad=yaw_locked,
+                        q_seed=q_pick,
+                        tilt_candidates_deg=(12.0, 20.0, 30.0, 0.0),
+                        symmetric_yaw=True,
+                    )
+                    if self.safety.check_path_safe(q_pick, q_lift, steps=16, gripper_norm=0.2) is not None:
+                        continue
+                    cost = float(np.linalg.norm(q_pre - q_unfold)) + float(np.linalg.norm(q_pick - q_pre))
+                    if cost < best_cost:
+                        best_cost = cost
+                        best_sol = (q_pre, q_pick, q_lift, yaw_locked, float(cand.confidence), actual_hang)
+                except (ValueError, RuntimeError):
+                    continue
+            if best_sol is not None:
+                return best_sol
+        return None
+
     def plan_pick_and_place(
         self,
         item: DetectedItem,
@@ -1085,30 +1325,54 @@ class PickPlaceBoxController:
             q_post[[1, 3]] = [-1.20, -2.35]
 
         pre_tilts = (0.0, 10.0, 20.0, 30.0) if is_tall else (0.0, 10.0, 20.0)
-        q_pre = self._solve_topdown_reach(
-            np.array([ix, iy, z_pre]),
-            preferred_yaw_rad=item.grasp_yaw_rad,
-            q_seed=q_unfold,
-            tilt_candidates_deg=pre_tilts,
-            symmetric_yaw=is_round or is_tall,
+        gg_sol = self._solve_graspgen_pick_waypoints(
+            item,
+            box,
+            q_unfold=q_unfold,
+            z_tbl_cmd=z_tbl_cmd,
+            z_lift_base=z_lift,
+            sag_z=sag_z,
         )
-        # Lock exact yaw achieved at q_pre so vertical descent pre->pick has zero wrist twist
-        r_pre = self.safety.fk_pad_tcp(q_pre)[:3, :3]
-        yaw_locked = float(np.arctan2(r_pre[1, 1], r_pre[0, 1]))
-        q_pick = self._solve_topdown_reach(
-            np.array([ix, iy, z_pick]),
-            preferred_yaw_rad=yaw_locked,
-            q_seed=q_pre,
-            tilt_candidates_deg=pre_tilts,
-            symmetric_yaw=is_tall,
-        )
-        q_lift = self._solve_topdown_reach(
-            np.array([ix, iy, z_lift]),
-            preferred_yaw_rad=yaw_locked,
-            q_seed=q_pick,
-            tilt_candidates_deg=(12.0, 20.0, 30.0, 0.0),
-            symmetric_yaw=True,
-        )
+        if gg_sol is not None:
+            q_pre, q_pick, q_lift, yaw_locked, plan_grasp_conf, actual_hang = gg_sol
+            plan_grasp_source = "graspgen"
+            # Recompute drop clearances for the actual GraspGen grasp height
+            if actual_hang > hang_below_pad:
+                hang_below_pad = actual_hang
+                z_above_box = (
+                    max(effective_box_clear_z + max(0.095, hang_below_pad + 0.045), z_tbl + 0.190) + sag_z
+                )
+                z_drop = (
+                    max(float(box.rim_z_m) + (0.030 if is_thin else 0.015), z_tbl + hang_below_pad + 0.025)
+                    + sag_z
+                )
+        else:
+            q_pre = self._solve_topdown_reach(
+                np.array([ix, iy, z_pre]),
+                preferred_yaw_rad=item.grasp_yaw_rad,
+                q_seed=q_unfold,
+                tilt_candidates_deg=pre_tilts,
+                symmetric_yaw=is_round or is_tall,
+            )
+            # Lock exact yaw achieved at q_pre so vertical descent pre->pick has zero wrist twist
+            r_pre = self.safety.fk_pad_tcp(q_pre)[:3, :3]
+            yaw_locked = float(np.arctan2(r_pre[1, 1], r_pre[0, 1]))
+            q_pick = self._solve_topdown_reach(
+                np.array([ix, iy, z_pick]),
+                preferred_yaw_rad=yaw_locked,
+                q_seed=q_pre,
+                tilt_candidates_deg=pre_tilts,
+                symmetric_yaw=is_tall,
+            )
+            q_lift = self._solve_topdown_reach(
+                np.array([ix, iy, z_lift]),
+                preferred_yaw_rad=yaw_locked,
+                q_seed=q_pick,
+                tilt_candidates_deg=(12.0, 20.0, 30.0, 0.0),
+                symmetric_yaw=True,
+            )
+            plan_grasp_source = "pca_fallback" if item.graspgen_candidates else "pca"
+            plan_grasp_conf = 0.0
 
         # Try partitioned in-box slots first (separating items placed into the same box),
         # then fall back to inward-pulled box center if near LiteArm reach limit.
@@ -1234,6 +1498,8 @@ class PickPlaceBoxController:
             skip_unfold_entry=skip_entry,
             skip_unfold_exit=skip_exit,
             end_at_unfold=end_at_unfold,
+            grasp_source=plan_grasp_source,
+            grasp_confidence=plan_grasp_conf,
         )
 
     def execute_plan(
@@ -1244,6 +1510,7 @@ class PickPlaceBoxController:
         stage: str = "full",
         frame_callback: Any = None,
         phase_callback: Any = None,
+        lift_abort_check: Any = None,
         initial_q_cmd: np.ndarray | None = None,
     ) -> dict[str, Any]:
         """Executes a validated `PickPlacePlan` (`stage='hover'` or `'full'`) to `plan.q_post_place`."""
@@ -1311,6 +1578,32 @@ class PickPlaceBoxController:
                 dl, plan.q_lift, plan.grip_norm_closed, plan.grip_norm_closed, _seg_dur(1.1), label="lift"
             )
             _notify("lift")
+            abort_reason = lift_abort_check() if lift_abort_check is not None else None
+            if abort_reason:
+                # Immediately abort empty grasp after lift: open gripper and retract directly
+                # to observation/retract pose without wasting ~6 s transiting to drop box.
+                self._move_joint_segment(
+                    dl, plan.q_lift, plan.grip_norm_closed, 1.0, _seg_dur(0.55, floor_s=0.22), label="abort_release"
+                )
+                if self.safety.check_path_safe(plan.q_lift, retract_target, steps=16, gripper_norm=1.0) is None:
+                    self._move_joint_segment(dl, retract_target, 1.0, 1.0, _seg_dur(1.0), label="abort_retract")
+                else:
+                    self._move_joint_segment(dl, plan.q_pre_pick, 1.0, 1.0, _seg_dur(0.8), label="abort_pre")
+                    self._move_joint_segment(dl, retract_target, 1.0, 1.0, _seg_dur(1.0), label="abort_retract")
+                if not plan.end_at_unfold:
+                    self._move_joint_segment(dl, plan.q_post_place, 1.0, 1.0, _seg_dur(1.2), label="abort_return")
+                self._hold(dl, plan.q_post_place, 1.0, _hold_dur(0.20, floor_s=0.08), label="abort_settled")
+                dt_s = time.perf_counter() - t0
+                return {
+                    "status": "aborted_empty_grasp",
+                    "reason": str(abort_reason),
+                    "stage": "full",
+                    "item": plan.item.label,
+                    "grip_norm": plan.grip_norm_closed,
+                    "drop_target_xy": plan.drop_target_xy,
+                    "steps": self._step_counter,
+                    "avg_step_ms": round(1000.0 * dt_s / max(1, self._step_counter), 2),
+                }
             self._move_joint_segment(
                 dl, plan.q_above_box, plan.grip_norm_closed, plan.grip_norm_closed, _seg_dur(1.5), label="carry_to_box"
             )
