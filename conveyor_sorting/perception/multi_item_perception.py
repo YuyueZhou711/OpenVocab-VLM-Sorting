@@ -16,6 +16,12 @@ from typing import Any, Callable, Mapping, Sequence
 import cv2
 import numpy as np
 
+from conveyor_sorting.perception.graspgen_client import (
+    GraspGenRemoteClient,
+    LiteGripGraspCandidate,
+    backproject_masked_points,
+    convert_graspgen_to_litegrip,
+)
 from conveyor_sorting.perception.rgb import camera_intrinsics, camera_world_pose_opencv
 from conveyor_sorting.robotics_plugin import add_skill_scripts
 from conveyor_sorting.perception.sam3_client import DEFAULT_SAM3_SERVER_URL, SAM3Detection, SAM3RemoteClient
@@ -78,6 +84,10 @@ class DetectedItem:
     label_score: float
     failure_reason: str
     patch_rgb: np.ndarray
+    mask_bool: np.ndarray | None = None
+    grasp_candidates: tuple[LiteGripGraspCandidate, ...] = ()
+    grasp_source: str = "contour"
+    graspgen_wall_ms: float = 0.0
 
 
 class SAM3ConceptMatcher:
@@ -493,6 +503,10 @@ def detect_items_on_belt(
     max_classify: int | None = None,
     classify_near_xy: tuple[float, float] | None = None,
     skip_classify_fn: Callable[[float, float], bool] | None = None,
+    depth_m: np.ndarray | None = None,
+    graspgen_client: GraspGenRemoteClient | None = None,
+    graspgen_max_tilt_deg: float = 35.0,
+    graspgen_min_confidence: float = 0.20,
 ) -> list[DetectedItem]:
     """Detects and classifies objects on the belt via two-stage Thor SAM 3 without QR/asset cheating."""
     h, w = rgb.shape[:2]
@@ -642,6 +656,69 @@ def detect_items_on_belt(
                 float(_det.score),
                 "stage1_only",
             )
+
+        grasp_cands: tuple[LiteGripGraspCandidate, ...] = ()
+        grasp_src = "contour"
+        grasp_ms = 0.0
+        if (
+            graspgen_client is not None
+            and depth_m is not None
+            and idx_item in classify_indices
+        ):
+            try:
+                pts_cam = backproject_masked_points(
+                    depth_m, mask_bool, k_mat, max_points=2048
+                )
+                if len(pts_cam) >= 24:
+                    # Keep object surface points strictly above the belt plane so belt silhouette
+                    # pixels never bias GraspGen toward grabbing the flat conveyor surface.
+                    pts_world = (pts_cam @ t_world_cam[:3, :3].T) + t_world_cam[:3, 3]
+                    obj_mask_w = pts_world[:, 2] >= float(belt_top_z) + 0.002
+                    obj_only = pts_cam[obj_mask_w]
+                    obj_world = pts_world[obj_mask_w]
+                    if len(obj_only) < 32:
+                        obj_mask_w = pts_world[:, 2] >= float(belt_top_z) - 0.001
+                        obj_only = pts_cam[obj_mask_w]
+                        obj_world = pts_world[obj_mask_w]
+                    if len(obj_only) >= 24:
+                        gg_resp = graspgen_client.predict_from_points(
+                            obj_only,
+                            num_grasps=200,
+                            topk_num_grasps=200,
+                            grasp_threshold=float(graspgen_min_confidence),
+                            filter_collisions=False,
+                        )
+                        grasp_ms = float(gg_resp.timing_ms.get("client_wall_ms", 0.0))
+                        obj_top_z = float(np.percentile(obj_world[:, 2], 95))
+                        min_pad_z = float(belt_top_z) + (
+                            0.040 if info["is_tall_cylinder"] else 0.0175
+                        )
+                        max_pad_z = max(min_pad_z + 0.006, obj_top_z + 0.004)
+                        adapted = convert_graspgen_to_litegrip(
+                            gg_resp.grasps_cam,
+                            gg_resp.confidences,
+                            t_world_cam,
+                            convention="conveyor_gtcp",
+                            support_z_m=float(belt_top_z),
+                            min_tip_clearance_m=0.0015,
+                            max_tilt_deg=float(graspgen_max_tilt_deg),
+                            min_confidence=float(graspgen_min_confidence),
+                            expected_center_xy=(float(info["x_m"]), float(info["y_m"])),
+                            max_xy_offset_m=min(0.036, max(0.022, 0.40 * float(info["span_major_m"]))),
+                            object_points_ref=obj_world,
+                            max_jaw_width_m=0.076,
+                            clamp_pad_z_min_m=min_pad_z,
+                            clamp_pad_z_max_m=max_pad_z,
+                            max_candidates=12,
+                        )
+                        if adapted:
+                            grasp_cands = tuple(adapted)
+                            grasp_src = "graspgen"
+                        else:
+                            grasp_src = "contour_fallback"
+            except Exception as exc:  # noqa: BLE001
+                grasp_src = f"contour_fallback({exc.__class__.__name__})"
+
         detections.append(
             DetectedItem(
                 x_m=info["x_m"],
@@ -662,6 +739,10 @@ def detect_items_on_belt(
                 label_score=float(label_score),
                 failure_reason=str(failure_reason),
                 patch_rgb=info["patch_rgb"],
+                mask_bool=mask_bool,
+                grasp_candidates=grasp_cands,
+                grasp_source=grasp_src,
+                graspgen_wall_ms=grasp_ms,
             )
         )
 

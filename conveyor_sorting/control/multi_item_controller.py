@@ -17,6 +17,11 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from conveyor_sorting.control.litearm_ik import LiteArmIk
+from conveyor_sorting.perception.graspgen_client import (
+    DEFAULT_GRASPGEN_SERVER_URL,
+    GraspGenRemoteClient,
+    LiteGripGraspCandidate,
+)
 from conveyor_sorting.perception.multi_item_perception import DetectedItem, LabelTemplateMatcher, detect_items_on_belt
 from conveyor_sorting.simulation.multi_item_scene import load_scene_items_config
 from conveyor_sorting.perception.rgb import camera_intrinsics, camera_world_pose_opencv
@@ -77,6 +82,9 @@ class MultiItemSortingController:
         category_to_zone: dict[str, str] | None = None,
         ik: LiteArmIk | None = None,
         realtime_perception: bool = False,
+        use_graspgen: bool = False,
+        graspgen_url: str | None = None,
+        graspgen_client: GraspGenRemoteClient | None = None,
     ) -> None:
         self.model = model
         self.data = data
@@ -109,6 +117,20 @@ class MultiItemSortingController:
         self.over_k = camera_intrinsics(model, self.over_cam_id, self.over_w, self.over_h)
         self.over_renderer = mujoco.Renderer(model, height=self.over_h, width=self.over_w)
         self.matcher = LabelTemplateMatcher(self.cfg_data)
+        self.graspgen_client: GraspGenRemoteClient | None = (
+            graspgen_client
+            if graspgen_client is not None
+            else (
+                GraspGenRemoteClient(graspgen_url or DEFAULT_GRASPGEN_SERVER_URL)
+                if (use_graspgen or graspgen_url)
+                else None
+            )
+        )
+        self.over_depth_renderer: mujoco.Renderer | None = None
+        if self.graspgen_client is not None:
+            self.over_depth_renderer = mujoco.Renderer(model, height=self.over_h, width=self.over_w)
+            self.over_depth_renderer.enable_depth_rendering()
+        self.graspgen_logs: list[dict[str, Any]] = []
 
         # Gripper parameters
         self.finger_open = 0.0425
@@ -330,17 +352,15 @@ class MultiItemSortingController:
         for _ in range(s_steps):
             self._step_sim(q_hold, finger_end, frame_cb=frame_cb)
 
-    def _solve_pad_6d(
+    def _solve_pad_rot_6d(
         self,
         pad_xyz: SequenceLike,
-        yaw_deg: float,
-        pitch_deg: float,
-        roll_deg: float,
+        rot_mat: np.ndarray,
         q_seed: np.ndarray | None = None,
         allow_branch_jump: bool = True,
     ) -> np.ndarray:
-        """Solves 7-DOF IK targeting finger-pad midpoint `pad_xyz` at ZYX Euler (yaw, pitch, roll)."""
-        rot_mat = Rotation.from_euler("ZYX", [yaw_deg, pitch_deg, roll_deg], degrees=True).as_matrix()
+        """Solves 7-DOF IK targeting finger-pad midpoint `pad_xyz` at exact 3x3 rotation `rot_mat`."""
+        rot_mat = np.asarray(rot_mat, dtype=np.float64).reshape(3, 3)
         target_tcp = np.asarray(pad_xyz, dtype=np.float64)[:3] - rot_mat @ np.array([0.0302, 0.0, 0.0])
         primary_seed = self.q_cmd_prev if q_seed is None else np.asarray(q_seed, dtype=np.float64)
         seed_list = [primary_seed]
@@ -380,8 +400,158 @@ class MultiItemSortingController:
                 return best_q
 
         if best_pe > 0.004:
-            raise ValueError(f"6D pad IK failed at {pad_xyz} (yaw={yaw_deg}, pitch={pitch_deg}, roll={roll_deg}): err={best_pe*1000:.2f} mm")
+            raise ValueError(f"6D pad rot IK failed at {pad_xyz}: err={best_pe*1000:.2f} mm")
         return best_q
+
+    def _solve_pad_6d(
+        self,
+        pad_xyz: SequenceLike,
+        yaw_deg: float,
+        pitch_deg: float,
+        roll_deg: float,
+        q_seed: np.ndarray | None = None,
+        allow_branch_jump: bool = True,
+    ) -> np.ndarray:
+        """Solves 7-DOF IK targeting finger-pad midpoint `pad_xyz` at ZYX Euler (yaw, pitch, roll)."""
+        rot_mat = Rotation.from_euler("ZYX", [yaw_deg, pitch_deg, roll_deg], degrees=True).as_matrix()
+        return self._solve_pad_rot_6d(pad_xyz, rot_mat, q_seed=q_seed, allow_branch_jump=allow_branch_jump)
+
+    def _move_pad_rot_tracking_belt(
+        self,
+        p_start_ref: np.ndarray,
+        p_end_ref: np.ndarray,
+        t_ref: float,
+        rot_mat: np.ndarray,
+        duration_s: float,
+        finger_target: float,
+        lead_s: float = 0.030,
+        ik_stride_steps: int = 5,
+        frame_cb: Optional[Callable[[mujoco.MjData], None]] = None,
+    ) -> None:
+        """Executes 6-DoF Cartesian descent along a GraspGen approach while tracking belt Y velocity."""
+        steps = max(1, int(round(duration_s / self.dt)))
+        q_seg_start = self.q_cmd_prev.copy()
+        q_seg_goal = self.q_cmd_prev.copy()
+        q_seed = self.q_cmd_prev.copy()
+        seg_len = ik_stride_steps
+        seg_step = 0
+        p0 = np.asarray(p_start_ref, dtype=np.float64)[:3]
+        p1 = np.asarray(p_end_ref, dtype=np.float64)[:3]
+
+        for s in range(1, steps + 1):
+            if (s - 1) % ik_stride_steps == 0:
+                s_end = min(steps, s + ik_stride_steps - 1)
+                seg_len = max(1, s_end - s + 1)
+                seg_step = 0
+                q_seg_start = self.q_cmd_prev.copy()
+                u_end = _minimum_jerk(s_end / steps)
+                p_cmd = (1.0 - u_end) * p0 + u_end * p1
+                t_pred = float(self.data.time) + (seg_len * self.dt) + lead_s
+                p_cmd = p_cmd.copy()
+                p_cmd[1] = float(p_cmd[1] + self.belt_vy_est * (t_pred - t_ref))
+                try:
+                    q_seg_goal = self._solve_pad_rot_6d(p_cmd, rot_mat, q_seed=q_seed, allow_branch_jump=False)
+                    q_seed = q_seg_goal
+                except ValueError:
+                    pass
+            seg_step += 1
+            alpha = seg_step / seg_len
+            self._step_sim((1.0 - alpha) * q_seg_start + alpha * q_seg_goal, finger_target, frame_cb=frame_cb)
+
+    def _ramp_gripper_rot_tracking_belt(
+        self,
+        p_pick_ref: np.ndarray,
+        t_ref: float,
+        rot_mat: np.ndarray,
+        finger_start: float,
+        finger_end: float,
+        duration_s: float,
+        settle_s: float = 0.04,
+        lead_s: float = 0.025,
+        ik_stride_steps: int = 5,
+        frame_cb: Optional[Callable[[mujoco.MjData], None]] = None,
+    ) -> float:
+        """Closes gripper at 6-DoF GraspGen pose while tracking belt Y velocity; returns final Y."""
+        steps = max(1, int(round(duration_s / self.dt)))
+        s_steps = max(0, int(round(settle_s / self.dt)))
+        total = steps + s_steps
+        q_seg_start = self.q_cmd_prev.copy()
+        q_seg_goal = self.q_cmd_prev.copy()
+        q_seed = self.q_cmd_prev.copy()
+        seg_len = ik_stride_steps
+        seg_step = 0
+        p_base = np.asarray(p_pick_ref, dtype=np.float64)[:3]
+
+        for s in range(1, total + 1):
+            if s <= steps:
+                u = _minimum_jerk(s / steps)
+                f_cmd = (1.0 - u) * finger_start + u * finger_end
+            else:
+                f_cmd = finger_end
+            if (s - 1) % ik_stride_steps == 0:
+                s_end = min(total, s + ik_stride_steps - 1)
+                seg_len = max(1, s_end - s + 1)
+                seg_step = 0
+                q_seg_start = self.q_cmd_prev.copy()
+                t_pred = float(self.data.time) + (seg_len * self.dt) + lead_s
+                p_cmd = np.array(
+                    [p_base[0], float(p_base[1] + self.belt_vy_est * (t_pred - t_ref)), p_base[2]],
+                    dtype=np.float64,
+                )
+                try:
+                    q_seg_goal = self._solve_pad_rot_6d(p_cmd, rot_mat, q_seed=q_seed, allow_branch_jump=False)
+                    q_seed = q_seg_goal
+                except ValueError:
+                    pass
+            seg_step += 1
+            alpha = seg_step / seg_len
+            self._step_sim((1.0 - alpha) * q_seg_start + alpha * q_seg_goal, f_cmd, frame_cb=frame_cb)
+        return float(p_base[1] + self.belt_vy_est * (float(self.data.time) - t_ref))
+
+    def _select_graspgen_plan(
+        self,
+        det: DetectedItem,
+        *,
+        z_lift: float,
+        y_offset: float = 0.0,
+        hover_retreat_m: float = 0.085,
+    ) -> tuple[LiteGripGraspCandidate, np.ndarray, float, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+        """Selects the highest-ranked IK-feasible 6-DoF GraspGen pose for LiteGrip."""
+        if not det.grasp_candidates:
+            return None
+        belt_z = float(self.cfg.conveyor_top_z)
+        min_hover_z = belt_z + (0.128 if det.is_tall_cylinder else 0.095)
+
+        for cand in det.grasp_candidates:
+            p_pick = cand.pad_pos_ref.copy()
+            p_pick[1] += float(y_offset)
+            p_hover = p_pick - float(hover_retreat_m) * cand.approach_vec_ref
+            if p_hover[2] < max(p_pick[2] + 0.070, min_hover_z):
+                p_hover[2] = max(p_pick[2] + 0.070, min_hover_z)
+
+            best_twin = None
+            best_dq = float("inf")
+            for rot_mat in (cand.rot_ref_0, cand.rot_ref_1):
+                try:
+                    q_h = self._solve_pad_rot_6d(p_hover, rot_mat, q_seed=self.q_park, allow_branch_jump=False)
+                    q_p = self._solve_pad_rot_6d(p_pick, rot_mat, q_seed=q_h, allow_branch_jump=False)
+                    q_l = self._solve_pad_rot_6d(
+                        np.array([p_pick[0], p_pick[1], float(z_lift)], dtype=np.float64),
+                        rot_mat,
+                        q_seed=q_p,
+                        allow_branch_jump=False,
+                    )
+                    dq = float(np.linalg.norm(q_p - self.q_park))
+                    if dq < best_dq:
+                        best_dq = dq
+                        # Horizontal yaw matching conveyor_gtcp top-down Euler convention
+                        jaw_yaw_deg = float(np.rad2deg(np.arctan2(-rot_mat[0, 1], rot_mat[1, 1])))
+                        best_twin = (cand, rot_mat, jaw_yaw_deg, p_hover, p_pick, q_h, q_p, q_l)
+                except ValueError:
+                    continue
+            if best_twin is not None:
+                return best_twin
+        return None
 
     def _select_topdown_grasp_plan(
         self,
@@ -446,6 +616,10 @@ class MultiItemSortingController:
         t_capture = float(self.data.time)
         self.over_renderer.update_scene(self.data, camera="overhead_camera")
         rgb = self.over_renderer.render().copy()
+        depth_m: np.ndarray | None = None
+        if self.over_depth_renderer is not None and classify:
+            self.over_depth_renderer.update_scene(self.data, camera="overhead_camera")
+            depth_m = self.over_depth_renderer.render().copy()
         t_wc = camera_world_pose_opencv(self.data, self.over_cam_id).copy()
         rmask = self.ik.build_robot_mask_from_fk(
             self.data.qpos[self.arm_qpos],
@@ -490,6 +664,8 @@ class MultiItemSortingController:
                 max_classify,
                 classify_near_xy,
                 skip_fn,
+                depth_m,
+                self.graspgen_client,
             )
             try:
                 while not fut.done():
@@ -524,6 +700,8 @@ class MultiItemSortingController:
                 max_classify=max_classify,
                 classify_near_xy=classify_near_xy,
                 skip_classify_fn=skip_fn,
+                depth_m=depth_m,
+                graspgen_client=self.graspgen_client,
             )
             final_wall = time.perf_counter() - wall_t0
 
@@ -641,13 +819,40 @@ class MultiItemSortingController:
             z_pad_drop = 0.078
 
         if abs(vy) < 1e-3:
-            try:
-                jaw_yaw_deg, q_hover, q_pick, q_lift = self._select_topdown_grasp_plan(
-                    det.x_m, det.y_m, z_pad_hover, z_pad_pick, z_pad_lift, det.yaw_rad
+            gg_plan = self._select_graspgen_plan(det, z_lift=z_pad_lift, y_offset=0.0)
+            if gg_plan is not None:
+                cand, _, jaw_yaw_deg, _, p_pick_gg, q_hover, q_pick, q_lift = gg_plan
+                lift_x, lift_y = float(p_pick_gg[0]), float(p_pick_gg[1])
+                self.graspgen_logs.append(
+                    {
+                        "mode": "stationary",
+                        "label_id": det.label_id,
+                        "source": "graspgen",
+                        "confidence": round(cand.confidence, 4),
+                        "tilt_deg": round(cand.tilt_deg, 2),
+                        "jaw_yaw_deg": round(jaw_yaw_deg, 1),
+                        "pad_xyz": [round(float(v), 4) for v in p_pick_gg],
+                        "wall_ms": round(det.graspgen_wall_ms, 1),
+                    }
                 )
-            except Exception as exc:
-                self._move_joint(self.q_park, 0.32, self.finger_open, frame_cb=frame_cb)
-                return False, f"pick_ik_failed:{exc}"
+            else:
+                try:
+                    jaw_yaw_deg, q_hover, q_pick, q_lift = self._select_topdown_grasp_plan(
+                        det.x_m, det.y_m, z_pad_hover, z_pad_pick, z_pad_lift, det.yaw_rad
+                    )
+                except Exception as exc:
+                    self._move_joint(self.q_park, 0.32, self.finger_open, frame_cb=frame_cb)
+                    return False, f"pick_ik_failed:{exc}"
+                lift_x, lift_y = det.x_m, det.y_m
+                if self.graspgen_client is not None:
+                    self.graspgen_logs.append(
+                        {
+                            "mode": "stationary",
+                            "label_id": det.label_id,
+                            "source": f"fallback_topdown({det.grasp_source})",
+                            "wall_ms": round(det.graspgen_wall_ms, 1),
+                        }
+                    )
 
             self._move_joint(q_hover, 0.38, self.finger_open, frame_cb=frame_cb)
             self._move_joint(q_pick, 0.28, self.finger_open, frame_cb=frame_cb)
@@ -663,7 +868,6 @@ class MultiItemSortingController:
                 self._ramp_gripper(self.grasp_open, self.finger_open, 0.12, settle_s=0.02, frame_cb=frame_cb)
                 self._move_joint(self.q_park, 0.36, self.finger_open, frame_cb=frame_cb)
                 return False, "transit_grasp_lost_during_lift"
-            lift_x, lift_y = det.x_m, det.y_m
         else:
             t_hover = float(self.data.time) + 0.36
             y_hover = float(det.y_m + vy * (t_hover - t_ref))
@@ -672,43 +876,111 @@ class MultiItemSortingController:
                 self._move_joint(self.q_park, 0.28, self.finger_open, frame_cb=frame_cb)
                 return False, f"pick_out_of_reach(y={y_pick_est:.3f})"
 
-            try:
-                jaw_yaw_deg, _, _, _ = self._select_topdown_grasp_plan(
-                    det.x_m, y_pick_est, z_pad_hover, z_pad_pick, z_pad_lift, det.yaw_rad
-                )
-                q_hover = self._solve_pad_6d(
-                    [det.x_m, y_hover, z_pad_hover], jaw_yaw_deg, 90.0, 0.0, q_seed=self.q_park, allow_branch_jump=False
-                )
-            except Exception as exc:
-                self._move_joint(self.q_park, 0.30, self.finger_open, frame_cb=frame_cb)
-                return False, f"moving_pick_ik_failed:{exc}"
+            dy_pick_est = y_pick_est - det.y_m
+            gg_plan = self._select_graspgen_plan(det, z_lift=z_pad_lift, y_offset=dy_pick_est)
+            if gg_plan is not None:
+                cand, rot_gg, jaw_yaw_deg, p_hover_est, _, _, _, _ = gg_plan
+                # Hover target at t_hover (shifted back from p_pick_est along belt Y)
+                p_hover_t0 = p_hover_est.copy()
+                p_hover_t0[1] -= dy_pick_est
+                p_hover_now = p_hover_t0.copy()
+                p_hover_now[1] += float(vy * (t_hover - t_ref))
+                try:
+                    q_hover = self._solve_pad_rot_6d(
+                        p_hover_now, rot_gg, q_seed=self.q_park, allow_branch_jump=False
+                    )
+                except Exception:
+                    gg_plan = None
 
-            self._move_joint(q_hover, 0.36, self.finger_open, frame_cb=frame_cb)
-            self._move_pad_tracking_belt(
-                det.x_m, det.y_m, t_ref, z_pad_hover, z_pad_pick,
-                jaw_yaw_deg, 90.0, 0.0, duration_s=0.26, finger_target=self.finger_open,
-                lead_s=0.035, frame_cb=frame_cb,
-            )
-            y_pick_now = self._ramp_gripper_tracking_belt(
-                det.x_m, det.y_m, t_ref, z_pad_pick,
-                jaw_yaw_deg, 90.0, 0.0, self.finger_open, self.grasp_open,
-                duration_s=0.22, settle_s=0.04, lead_s=0.025, frame_cb=frame_cb,
-            )
-            held, gap = self._check_held_grasp()
-            if not held:
-                self._ramp_gripper(self.grasp_open, self.finger_open, 0.12, settle_s=0.02, frame_cb=frame_cb)
-                self._move_joint(q_hover, 0.26, self.finger_open, frame_cb=frame_cb)
-                self._move_joint(self.q_park, 0.34, self.finger_open, frame_cb=frame_cb)
-                return False, f"pick_empty_grasp(gap={gap:.4f})"
+            if gg_plan is not None:
+                cand, rot_gg, jaw_yaw_deg, p_hover_est, _, _, _, _ = gg_plan
+                p_hover_ref = p_hover_est.copy()
+                p_hover_ref[1] -= dy_pick_est
+                p_pick_ref = cand.pad_pos_ref.copy()
+                self.graspgen_logs.append(
+                    {
+                        "mode": "moving",
+                        "label_id": det.label_id,
+                        "source": "graspgen",
+                        "confidence": round(cand.confidence, 4),
+                        "tilt_deg": round(cand.tilt_deg, 2),
+                        "jaw_yaw_deg": round(jaw_yaw_deg, 1),
+                        "pad_xyz_t0": [round(float(v), 4) for v in p_pick_ref],
+                        "wall_ms": round(det.graspgen_wall_ms, 1),
+                    }
+                )
+                self._move_joint(q_hover, 0.36, self.finger_open, frame_cb=frame_cb)
+                self._move_pad_rot_tracking_belt(
+                    p_hover_ref, p_pick_ref, t_ref, rot_gg,
+                    duration_s=0.26, finger_target=self.finger_open,
+                    lead_s=0.035, frame_cb=frame_cb,
+                )
+                y_pick_now = self._ramp_gripper_rot_tracking_belt(
+                    p_pick_ref, t_ref, rot_gg, self.finger_open, self.grasp_open,
+                    duration_s=0.22, settle_s=0.04, lead_s=0.025, frame_cb=frame_cb,
+                )
+                held, gap = self._check_held_grasp()
+                if not held:
+                    self._ramp_gripper(self.grasp_open, self.finger_open, 0.12, settle_s=0.02, frame_cb=frame_cb)
+                    self._move_joint(q_hover, 0.26, self.finger_open, frame_cb=frame_cb)
+                    self._move_joint(self.q_park, 0.34, self.finger_open, frame_cb=frame_cb)
+                    return False, f"pick_empty_grasp(gap={gap:.4f})"
 
-            lift_x, lift_y = det.x_m, y_pick_now
-            q_lift = self._solve_pad_6d(
-                [lift_x, lift_y, z_pad_lift], jaw_yaw_deg, 90.0, 0.0, q_seed=self.q_cmd_prev, allow_branch_jump=False
-            )
-            if not self._move_joint(q_lift, 0.28, self.grasp_open, frame_cb=frame_cb, check_grasp=True):
-                self._ramp_gripper(self.grasp_open, self.finger_open, 0.12, settle_s=0.02, frame_cb=frame_cb)
-                self._move_joint(self.q_park, 0.34, self.finger_open, frame_cb=frame_cb)
-                return False, "transit_grasp_lost_during_lift"
+                lift_x, lift_y = float(p_pick_ref[0]), y_pick_now
+                q_lift = self._solve_pad_6d(
+                    [lift_x, lift_y, z_pad_lift], jaw_yaw_deg, 90.0, 0.0, q_seed=self.q_cmd_prev, allow_branch_jump=False
+                )
+                if not self._move_joint(q_lift, 0.28, self.grasp_open, frame_cb=frame_cb, check_grasp=True):
+                    self._ramp_gripper(self.grasp_open, self.finger_open, 0.12, settle_s=0.02, frame_cb=frame_cb)
+                    self._move_joint(self.q_park, 0.34, self.finger_open, frame_cb=frame_cb)
+                    return False, "transit_grasp_lost_during_lift"
+            else:
+                if self.graspgen_client is not None:
+                    self.graspgen_logs.append(
+                        {
+                            "mode": "moving",
+                            "label_id": det.label_id,
+                            "source": f"fallback_topdown({det.grasp_source})",
+                            "wall_ms": round(det.graspgen_wall_ms, 1),
+                        }
+                    )
+                try:
+                    jaw_yaw_deg, _, _, _ = self._select_topdown_grasp_plan(
+                        det.x_m, y_pick_est, z_pad_hover, z_pad_pick, z_pad_lift, det.yaw_rad
+                    )
+                    q_hover = self._solve_pad_6d(
+                        [det.x_m, y_hover, z_pad_hover], jaw_yaw_deg, 90.0, 0.0, q_seed=self.q_park, allow_branch_jump=False
+                    )
+                except Exception as exc:
+                    self._move_joint(self.q_park, 0.30, self.finger_open, frame_cb=frame_cb)
+                    return False, f"moving_pick_ik_failed:{exc}"
+
+                self._move_joint(q_hover, 0.36, self.finger_open, frame_cb=frame_cb)
+                self._move_pad_tracking_belt(
+                    det.x_m, det.y_m, t_ref, z_pad_hover, z_pad_pick,
+                    jaw_yaw_deg, 90.0, 0.0, duration_s=0.26, finger_target=self.finger_open,
+                    lead_s=0.035, frame_cb=frame_cb,
+                )
+                y_pick_now = self._ramp_gripper_tracking_belt(
+                    det.x_m, det.y_m, t_ref, z_pad_pick,
+                    jaw_yaw_deg, 90.0, 0.0, self.finger_open, self.grasp_open,
+                    duration_s=0.22, settle_s=0.04, lead_s=0.025, frame_cb=frame_cb,
+                )
+                held, gap = self._check_held_grasp()
+                if not held:
+                    self._ramp_gripper(self.grasp_open, self.finger_open, 0.12, settle_s=0.02, frame_cb=frame_cb)
+                    self._move_joint(q_hover, 0.26, self.finger_open, frame_cb=frame_cb)
+                    self._move_joint(self.q_park, 0.34, self.finger_open, frame_cb=frame_cb)
+                    return False, f"pick_empty_grasp(gap={gap:.4f})"
+
+                lift_x, lift_y = det.x_m, y_pick_now
+                q_lift = self._solve_pad_6d(
+                    [lift_x, lift_y, z_pad_lift], jaw_yaw_deg, 90.0, 0.0, q_seed=self.q_cmd_prev, allow_branch_jump=False
+                )
+                if not self._move_joint(q_lift, 0.28, self.grasp_open, frame_cb=frame_cb, check_grasp=True):
+                    self._ramp_gripper(self.grasp_open, self.finger_open, 0.12, settle_s=0.02, frame_cb=frame_cb)
+                    self._move_joint(self.q_park, 0.34, self.finger_open, frame_cb=frame_cb)
+                    return False, "transit_grasp_lost_during_lift"
 
         slot_idx = self.zone_counts[target_zone]
         dx, dy = self.zone_slot_offsets[slot_idx % len(self.zone_slot_offsets)]

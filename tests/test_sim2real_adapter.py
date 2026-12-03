@@ -339,6 +339,47 @@ def test_loop_fast_observe_chaining_short_item_and_sag_tolerance() -> None:
     plan2 = ctrl.plan_pick_and_place(item2_short, box, q_start=plan1.q_post_place, q_return=OBSERVE_POSE_Q)
     assert np.allclose(plan2.q_post_place, OBSERVE_POSE_Q, atol=2e-3)
 
+    # Replay two cycles through the executor, feeding commands back as joint readings.
+    # This catches redundant return_start commands even if the nominal endpoint is correct.
+    from litearm_sim2real.constants import GOAL_POSITION_KEYS, JOINT_POSITION_KEYS
+
+    class LoopbackDevice:
+        def __init__(self, q):
+            self.meas = dict(zip(JOINT_POSITION_KEYS.values(), [*q, 1.0], strict=True))
+
+        def begin_stepping(self):
+            return self.meas
+
+        def step(self, commands):
+            self.meas = {
+                key: commands[GOAL_POSITION_KEYS[joint]] for joint, key in JOINT_POSITION_KEYS.items()
+            }
+            return self.meas
+
+        def end_stepping(self):
+            pass
+
+    first = ctrl.plan_pick_and_place(item1, box, q_start=q_sagged, end_at_unfold=True)
+    second = ctrl.plan_pick_and_place(
+        item2_short, box, q_start=first.q_post_place, end_at_unfold=True,
+    )
+    assert second.skip_unfold_entry
+    dl = LoopbackDevice(first.q_start)
+    for plan in (first, second):
+        phases = []
+        ctrl.execute_plan(dl, plan, frame_callback=lambda _, label: phases.append(label))
+        assert phases.index("release_hold") < phases.index("lift_clear_box") < phases.index("retract_unfold")
+        assert phases[-1] == "settled"
+        assert "return_start" not in phases and "observe_pose" not in phases
+        np.testing.assert_allclose(ctrl._read_q_arm(dl.meas), plan.q_post_place, atol=1e-6)
+    assert phases[1] == "pre_pick" and "unfold" not in phases
+
+    single = ctrl.plan_pick_and_place(item1, box, q_start=first.q_start)
+    phases = []
+    ctrl.execute_plan(LoopbackDevice(single.q_start), single, frame_callback=lambda _, label: phases.append(label))
+    assert "return_start" in phases
+    np.testing.assert_allclose(single.q_post_place, single.q_start)
+
     # Non-round rectangular box MUST grasp along narrow axis (never 90 deg rotated onto long axis)
     rect_item = DetectedItem(
         center_base=np.array([-0.161, 0.308, 0.115], dtype=np.float64),
@@ -358,3 +399,106 @@ def test_loop_fast_observe_chaining_short_item_and_sag_tolerance() -> None:
     jaw_y /= np.linalg.norm(jaw_y)
     des_y = np.array([np.cos(rect_item.grasp_yaw_rad), np.sin(rect_item.grasp_yaw_rad)])
     assert abs(float(np.dot(jaw_y, des_y))) > 0.95  # within ~18 deg of narrow axis (not 90 deg!)
+
+
+def test_partitioned_box_drop_slots_separate_items() -> None:
+    """Items placed into the same box should target distinct well-separated interior slots."""
+    from litearm_sim2real.pick_place_box import (
+        DetectedBox,
+        DetectedItem,
+        OBSERVE_POSE_Q,
+        PickPlaceBoxController,
+    )
+
+    ctrl = PickPlaceBoxController(
+        config_dir=D405_CONFIG_DIR,
+        skip_safety_setup=True,
+        table_z_m=-0.0001,
+        gravity_sag_z_m=0.0050,
+    )
+    brown_box = DetectedBox(
+        center_base=np.array([-0.385, 0.445, -0.0031], dtype=np.float64),
+        rim_z_m=0.124,
+        span_xy_m=(0.172, 0.231),
+        centroid_uv=(800.0, 280.0),
+        score=0.95,
+        label="brown_box",
+    )
+    white_box = DetectedBox(
+        center_base=np.array([-0.204, 0.495, -0.0031], dtype=np.float64),
+        rim_z_m=0.085,
+        span_xy_m=(0.191, 0.153),
+        centroid_uv=(780.0, 520.0),
+        score=0.95,
+        label="white_box",
+    )
+    bottle = DetectedItem(
+        center_base=np.array([-0.116, 0.260, -0.0031], dtype=np.float64),
+        table_z_m=-0.0031,
+        top_z_m=0.164,
+        height_m=0.167,
+        width_minor_m=0.034,
+        width_major_m=0.044,
+        grasp_yaw_rad=0.2,
+        centroid_uv=(500.0, 460.0),
+        area_px=3500,
+        label="bottle",
+        score=0.90,
+        target_box_key="brown_box",
+    )
+    jelly = DetectedItem(
+        center_base=np.array([-0.275, 0.163, -0.0031], dtype=np.float64),
+        table_z_m=-0.0031,
+        top_z_m=0.045,
+        height_m=0.048,
+        width_minor_m=0.060,
+        width_major_m=0.064,
+        grasp_yaw_rad=0.5,
+        centroid_uv=(480.0, 290.0),
+        area_px=6200,
+        label="small container",
+        score=0.93,
+        target_box_key="brown_box",
+    )
+    pen = DetectedItem(
+        center_base=np.array([-0.207, 0.221, -0.0031], dtype=np.float64),
+        table_z_m=-0.0031,
+        top_z_m=0.015,
+        height_m=0.018,
+        width_minor_m=0.014,
+        width_major_m=0.125,
+        grasp_yaw_rad=0.8,
+        centroid_uv=(540.0, 380.0),
+        area_px=1400,
+        label="pen",
+        score=0.88,
+        target_box_key="white_box",
+    )
+
+    p_b1 = ctrl.plan_pick_and_place(bottle, brown_box, q_start=OBSERVE_POSE_Q, end_at_unfold=True)
+    p_b2 = ctrl.plan_pick_and_place(
+        jelly,
+        brown_box,
+        q_start=p_b1.q_post_place,
+        end_at_unfold=True,
+        placed_drop_xy=[p_b1.drop_target_xy],
+        placed_max_top_z_m=bottle.top_z_m,
+    )
+    dist_brown = float(np.hypot(p_b2.drop_target_xy[0] - p_b1.drop_target_xy[0], p_b2.drop_target_xy[1] - p_b1.drop_target_xy[1]))
+    assert dist_brown >= 0.055, f"brown_box drops too close: {p_b1.drop_target_xy} vs {p_b2.drop_target_xy}"
+    z_ab_b2 = float(ctrl.safety.fk_pad_tcp(p_b2.q_above_box)[2, 3])
+    assert z_ab_b2 >= bottle.top_z_m + 0.090
+
+    p_w1 = ctrl.plan_pick_and_place(pen, white_box, q_start=OBSERVE_POSE_Q, end_at_unfold=True)
+    p_w2 = ctrl.plan_pick_and_place(
+        pen,
+        white_box,
+        q_start=p_w1.q_post_place,
+        end_at_unfold=True,
+        placed_drop_xy=[p_w1.drop_target_xy],
+        placed_max_top_z_m=pen.top_z_m,
+    )
+    dist_white = float(np.hypot(p_w2.drop_target_xy[0] - p_w1.drop_target_xy[0], p_w2.drop_target_xy[1] - p_w1.drop_target_xy[1]))
+    assert 0.025 <= dist_white <= 0.045, f"white_box pen drops should stay close to center: {p_w1.drop_target_xy} vs {p_w2.drop_target_xy}"
+
+

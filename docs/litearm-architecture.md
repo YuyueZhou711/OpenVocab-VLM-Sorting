@@ -12,7 +12,7 @@ local controller.
 
 The [rendering script](../conveyor_sorting/cli/render_video.py) advances
 simulation in 0.002 s steps and samples one frame per 1/30 s of simulation
-time. The [eight-cookie demo](../outputs/litearm/litearm_cookie_sorting.mp4) contains
+time. The [eight-cookie demo](../outputs/simulation/litearm/litearm_cookie_sorting.mp4) contains
 690 frames, which play in 23.00 s at 30 fps. The simulated time was 22.99 s. The
 overlay displays the resulting 1× playback speed.
 
@@ -52,7 +52,7 @@ controller locally using Python and MuJoCo.
 ### Antigravity during development
 
 - It examines the workspace, TCP coordinates, and reachability while editing IK, controller code, YAML settings, and verification tools.
-- It runs [staged verification](../conveyor_sorting/cli/stage_verify_litearm.py) and [evaluation](../conveyor_sorting/cli/eval_litearm.py) according to the Robotics plugin workflow. In the documented demo, inspecting overhead frames identified yaw jumps from partial masking. Adding the area filter reduced `missed` from 1 to 0. Video and [contact sheets](../outputs/litearm/litearm_video_contact_sheet.png) help inspect collisions, grasping, stack stability, and overlays.
+- It runs [staged verification](../conveyor_sorting/cli/stage_verify_litearm.py) and [evaluation](../conveyor_sorting/cli/eval_litearm.py) according to the Robotics plugin workflow. In the documented demo, inspecting overhead frames identified yaw jumps from partial masking. Adding the area filter reduced `missed` from 1 to 0. Video and [contact sheets](../outputs/simulation/litearm/litearm_video_contact_sheet.png) help inspect collisions, grasping, stack stability, and overlays.
 - It can map requests such as reducing grip, swapping boxes, prioritizing orange packs, or increasing the sampling rate to YAML changes or `--set` overrides. `validate_controller_params()` checks the resulting settings, including clearance above the belt, before validation. Requests for more packs or a smaller wrist-camera inset can require changes to the scene, stacking limits, or video HUD and another render.
 
 ```text

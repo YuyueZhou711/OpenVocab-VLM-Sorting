@@ -138,7 +138,7 @@ The two November 20 Antigravity / Astra runs are under `recordings/`. The
 stationary-belt run contains prompts, image and grasp verification, and task
 exports. The moving-belt run contains preflight checks, contact and belt
 telemetry, verification scripts, and a task export. Recorded paths, runtime
-state and logs are local artifacts. Real-machine run records under `outputs/`
-(sorting, pick-and-place, camera setup, and the cup real recordings) are
-committed; `recordings/`, simulation outputs, virtual environments, generated
-assets, the local LiteArm model and local third-party checkouts are ignored.
+state and logs are local artifacts. The curated 2026-11-30 real-machine records
+already committed under `outputs/` remain in the repository; new run outputs,
+`recordings/`, `backups/`, virtual environments, generated assets, the local
+LiteArm model and local third-party checkouts are ignored.
