@@ -42,6 +42,7 @@ class SegmentRequest(BaseModel):
     concept_prompts: dict[str, list[str]] = Field(default_factory=dict)
     score_threshold: float = 0.30
     deduplicate_iou: float = 0.45
+    dedup_within_concept: bool = False
     min_area_px: int = 100
     max_area_frac: float = 0.75
     crop_xyxy: list[int] | None = None
@@ -53,6 +54,7 @@ class CameraSegmentRequest(BaseModel):
     concept_prompts: dict[str, list[str]] = Field(default_factory=dict)
     score_threshold: float = 0.30
     deduplicate_iou: float = 0.45
+    dedup_within_concept: bool = False
     min_area_px: int = 100
     max_area_frac: float = 0.75
     crop_xyxy: list[int] | None = None
@@ -374,6 +376,7 @@ class Sam3ConceptEngine:
         concept_prompts: dict[str, list[str]] | None = None,
         score_threshold: float = 0.30,
         deduplicate_iou: float = 0.45,
+        dedup_within_concept: bool = False,
         min_area_px: int = 100,
         max_area_frac: float = 0.75,
         crop_xyxy: list[int] | None = None,
@@ -500,14 +503,19 @@ class Sam3ConceptEngine:
             torch.cuda.synchronize()
             t_gnd1 = time.perf_counter()
 
-        # Cross-concept instance deduplication (winner-takes-all per physical object)
+        # Instance deduplication: global cross-concept NMS by default, or within-concept
+        # grouped NMS when `dedup_within_concept=True` (isolates box vs item prompt groups
+        # while suppressing duplicate masks across open-vocab item prompts before PNG encoding).
         raw_candidates.sort(key=lambda d: d["score"], reverse=True)
         kept: list[dict[str, Any]] = []
         for cand in raw_candidates:
             m_cand = cand["_mask_crop"]
             if deduplicate_iou > 0.0 and m_cand is not None:
                 dup = False
+                cand_concept = cand["concept"]
                 for prev in kept:
+                    if dedup_within_concept and prev["concept"] != cand_concept:
+                        continue
                     if _mask_iou(m_cand, prev["_mask_crop"]) >= float(deduplicate_iou):
                         dup = True
                         break
@@ -648,6 +656,7 @@ def create_app() -> Starlette:
             concept_prompts=req.concept_prompts,
             score_threshold=req.score_threshold,
             deduplicate_iou=req.deduplicate_iou,
+            dedup_within_concept=req.dedup_within_concept,
             min_area_px=req.min_area_px,
             max_area_frac=req.max_area_frac,
             crop_xyxy=req.crop_xyxy,
@@ -675,6 +684,7 @@ def create_app() -> Starlette:
             concept_prompts=req.concept_prompts,
             score_threshold=req.score_threshold,
             deduplicate_iou=req.deduplicate_iou,
+            dedup_within_concept=req.dedup_within_concept,
             min_area_px=req.min_area_px,
             max_area_frac=req.max_area_frac,
             crop_xyxy=req.crop_xyxy,

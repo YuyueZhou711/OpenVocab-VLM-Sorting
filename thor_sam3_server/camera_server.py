@@ -144,13 +144,55 @@ class ThorD405Camera:
 
         self._stop.clear()
         self._thread = threading.Thread(
-            target=self._loop, args=(pipe, align, filters), name="thor-d405", daemon=True
+            target=self._loop, args=(target_serial,), name="thor-d405", daemon=True
         )
         self._thread.start()
 
-    def _loop(self, pipe: Any, align: Any, filters: list[Any]) -> None:
+    def _build_align_and_filters(self) -> tuple[Any, list[Any]]:
+        import pyrealsense2 as rs
+
+        align = rs.align(rs.stream.color)
+        filters: list[Any] = []
+        if self._enable_depth_filters:
+            spatial = rs.spatial_filter()
+            spatial.set_option(rs.option.filter_magnitude, 2)
+            spatial.set_option(rs.option.filter_smooth_alpha, 0.5)
+            spatial.set_option(rs.option.filter_smooth_delta, 20)
+            temporal = rs.temporal_filter()
+            temporal.set_option(rs.option.filter_smooth_alpha, 0.4)
+            temporal.set_option(rs.option.filter_smooth_delta, 20)
+            filters = [spatial, temporal]
+        return align, filters
+
+    def _restart_pipeline(self, target_serial: str) -> tuple[Any, Any, list[Any]]:
+        import pyrealsense2 as rs
+
+        if self._pipe is not None:
+            try:
+                self._pipe.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            self._pipe = None
+        time.sleep(0.5)
+        pipe = rs.pipeline()
+        cfg = rs.config()
+        cfg.enable_device(target_serial)
+        cfg.enable_stream(rs.stream.color, self._width, self._height, rs.format.rgb8, self._fps)
+        cfg.enable_stream(rs.stream.depth, self._width, self._height, rs.format.z16, self._fps)
+        pipe.start(cfg)
+        self._pipe = pipe
+        align, filters = self._build_align_and_filters()
+        print("[Thor-Camera] RealSense pipeline restarted cleanly.", flush=True)
+        return pipe, align, filters
+
+    def _loop(self, target_serial: str) -> None:
+        pipe = self._pipe
+        align, filters = self._build_align_and_filters()
+        consecutive_errs = 0
         while not self._stop.is_set():
             try:
+                if pipe is None:
+                    pipe, align, filters = self._restart_pipeline(target_serial)
                 fs = align.process(pipe.wait_for_frames(2000))
                 c_frm = fs.get_color_frame()
                 d_frm = fs.get_depth_frame()
@@ -166,20 +208,52 @@ class ThorD405Camera:
                     self._latest_rgb = rgb
                     self._latest_depth_u16 = dep_u16
                     self._latest_ts_ns = ts_ns
+                consecutive_errs = 0
             except Exception as exc:  # noqa: BLE001
                 self._last_error = str(exc)
-                time.sleep(0.02)
+                consecutive_errs += 1
+                if consecutive_errs >= 3:
+                    print(
+                        f"[Thor-Camera] Stream stalled ({consecutive_errs} errors: {exc}); "
+                        "auto-restarting D405 pipeline...",
+                        flush=True,
+                    )
+                    try:
+                        pipe, align, filters = self._restart_pipeline(target_serial)
+                        consecutive_errs = 0
+                    except Exception as rexc:  # noqa: BLE001
+                        self._last_error = f"restart failed: {rexc}"
+                        pipe = None
+                        time.sleep(1.0)
+                else:
+                    time.sleep(0.05)
 
-    def get_latest(self) -> tuple[np.ndarray, np.ndarray, int]:
+    def frame_age_s(self) -> float:
+        with self._lock:
+            if self._latest_ts_ns <= 0:
+                return float("inf")
+            return max(0.0, (time.time_ns() - self._latest_ts_ns) / 1e9)
+
+    def get_latest(self, *, max_age_s: float = 3.0) -> tuple[np.ndarray, np.ndarray, int]:
         with self._lock:
             if self._latest_rgb is None or self._latest_depth_u16 is None:
                 raise RuntimeError(f"Thor camera buffer empty ({self._last_error})")
+            age_s = max(0.0, (time.time_ns() - self._latest_ts_ns) / 1e9)
+            if age_s > max_age_s:
+                raise RuntimeError(
+                    f"Thor camera frame stale ({age_s:.1f}s > {max_age_s:.1f}s; last_err={self._last_error})"
+                )
             return self._latest_rgb.copy(), self._latest_depth_u16.copy(), self._latest_ts_ns
 
-    def get_latest_rgb(self) -> tuple[np.ndarray, int]:
+    def get_latest_rgb(self, *, max_age_s: float = 3.0) -> tuple[np.ndarray, int]:
         with self._lock:
             if self._latest_rgb is None:
                 raise RuntimeError(f"Thor camera RGB empty ({self._last_error})")
+            age_s = max(0.0, (time.time_ns() - self._latest_ts_ns) / 1e9)
+            if age_s > max_age_s:
+                raise RuntimeError(
+                    f"Thor camera RGB stale ({age_s:.1f}s > {max_age_s:.1f}s; last_err={self._last_error})"
+                )
             return self._latest_rgb.copy(), self._latest_ts_ns
 
     def stop(self) -> None:
@@ -226,19 +300,39 @@ def create_app() -> Starlette:
     async def health(_request: Request) -> JSONResponse:
         if _CAM is None or not _CAM.info.get("connected"):
             return JSONResponse({"status": "starting", "connected": False}, status_code=503)
-        return JSONResponse({"status": "ok", **_CAM.info})
+        age_s = _CAM.frame_age_s()
+        if age_s > 3.0:
+            return JSONResponse(
+                {
+                    "status": "stale",
+                    "connected": False,
+                    "frame_age_s": round(age_s, 2),
+                    "last_error": _CAM._last_error,
+                },
+                status_code=503,
+            )
+        return JSONResponse({"status": "ok", "frame_age_s": round(age_s, 3), **_CAM.info})
 
     async def camera_info(_request: Request) -> JSONResponse:
         if _CAM is None or not _CAM.info.get("connected"):
             return JSONResponse({"connected": False}, status_code=503)
-        return JSONResponse(_CAM.info)
+        age_s = _CAM.frame_age_s()
+        if age_s > 3.0:
+            return JSONResponse(
+                {"connected": False, "frame_age_s": round(age_s, 2), "error": _CAM._last_error},
+                status_code=503,
+            )
+        return JSONResponse({"frame_age_s": round(age_s, 3), **_CAM.info})
 
     async def camera_frame(request: Request) -> JSONResponse:
         if _CAM is None or not _CAM.info.get("connected"):
             return JSONResponse({"error": "camera not ready"}, status_code=503)
         inc_depth = request.query_params.get("include_depth", "1") != "0"
         jpeg_q = int(request.query_params.get("jpeg_quality", "92"))
-        rgb, dep_u16, ts_ns = _CAM.get_latest()
+        try:
+            rgb, dep_u16, ts_ns = _CAM.get_latest()
+        except RuntimeError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=503)
         out: dict[str, Any] = {
             "width": int(rgb.shape[1]),
             "height": int(rgb.shape[0]),
@@ -254,7 +348,10 @@ def create_app() -> Starlette:
         if _CAM is None or not _CAM.info.get("connected"):
             return JSONResponse({"error": "camera not ready"}, status_code=503)
         jpeg_q = int(request.query_params.get("jpeg_quality", "80"))
-        rgb, _ = _CAM.get_latest_rgb()
+        try:
+            rgb, _ = _CAM.get_latest_rgb()
+        except RuntimeError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=503)
         return Response(content=_encode_rgb_jpeg(rgb, quality=jpeg_q), media_type="image/jpeg")
 
     return Starlette(

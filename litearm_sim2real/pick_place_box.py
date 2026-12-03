@@ -27,6 +27,7 @@ from litearm_sim2real.safety import LiteArmSafetyAndIk
 
 if TYPE_CHECKING:
     from conveyor_sorting.perception.graspgen_client import GraspGenRemoteClient, LiteGripGraspCandidate
+    from conveyor_sorting.perception.qwen_vlm_client import QwenVLMRemoteClient
     from conveyor_sorting.perception.sam3_client import SAM3RemoteClient
 
 
@@ -49,6 +50,8 @@ class DetectedItem:
     graspgen_candidates: tuple[Any, ...] = ()
     grasp_source: str = "pca"
     mask_bool: np.ndarray | None = None
+    vlm_category: str = ""
+    vlm_confidence: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -72,6 +75,7 @@ class PerceptionStats:
     sam3_server_timing_ms: dict[str, float] = field(default_factory=dict)
     sam3_detections_raw: int = 0
     sam3_error: str = ""
+    qwen_wall_s: float = 0.0
     graspgen_wall_s: float = 0.0
     rgbd_localize_s: float = 0.0
     total_s: float = 0.0
@@ -272,12 +276,14 @@ def detect_items_and_box_rgbd_with_stats(
     pts[valid] = cal.pixel_depth_to_base(u_grid[valid], v_grid[valid], depth_m[valid])
 
     x_lo, x_hi, y_lo, y_hi = roi_base_xy
+    # Exclude robot arm base mounting plate region (x > 0.02 m, y < 0.14 m) from workspace ROI
     in_roi = (
         valid
         & (pts[..., 0] >= x_lo)
         & (pts[..., 0] <= x_hi)
         & (pts[..., 1] >= y_lo)
         & (pts[..., 1] <= y_hi)
+        & ~((pts[..., 0] > 0.02) & (pts[..., 1] < 0.14))
     )
     if int(np.count_nonzero(in_roi)) < 500:
         dt = time.perf_counter() - t_total0
@@ -498,14 +504,19 @@ def enrich_item_with_graspgen(
     *,
     graspgen_max_tilt_deg: float = 22.0,
     graspgen_min_confidence: float = 0.25,
-    tall_bottle_max_tilt_deg: float = 8.0,
+    tall_bottle_max_tilt_deg: float = 4.0,
+    tall_bottle_min_confidence: float = 0.35,
     tall_bottle_max_xy_offset_m: float = 0.018,
 ) -> tuple[DetectedItem, float]:
     """Queries Thor GraspGen lazily for a single `DetectedItem` and attaches ranked LiteGrip candidates.
 
     For tall standing bottles (``height_m >= 0.125 m``), computes the 3D bottle-cap center
-    from the top 2.5 cm of the point cloud and prioritizes strictly near-vertical grasps
-    (``tilt <= 8 deg``) tightly centered on the cap/neck collar (``<= 1.8 cm``).
+    from the top 2.5 cm of the point cloud and applies a 3-tier verticality-first cascade:
+      - Tier 1: ``tilt <= 4.0 deg``, ``conf >= 0.35``, ``xy_dist <= 1.8 cm``
+      - Tier 2: ``tilt <= 8.0 deg``, ``conf >= 0.30``, ``xy_dist <= 2.0 cm``
+      - Tier 3: ``tilt <= 12.0 deg``, ``conf >= 0.25``, ``xy_dist <= 2.2 cm``
+    Within each tier, ``prioritize_vertical_tilt=True`` ensures smaller tilt strictly
+    dominates higher confidence, with cap-center proximity and confidence breaking ties.
     """
     if item.mask_bool is None:
         return item, 0.0
@@ -550,7 +561,8 @@ def enrich_item_with_graspgen(
         cx, cy = float(item.center_base[0]), float(item.center_base[1])
 
         if item.height_m >= 0.125:
-            # Tall standing bottle: anchor onto top-2.5 cm cap/collar 3D center and prefer <= 8 deg verticality
+            # Tall standing bottle: anchor onto top-2.5 cm cap/collar 3D center and apply
+            # strict 3-tier verticality-first selection (<=4 deg -> <=8 deg -> <=12 deg).
             top_z_pc = float(np.percentile(pts_base_obj[:, 2], 96))
             cap_pts = pts_base_obj[pts_base_obj[:, 2] >= (top_z_pc - 0.025)]
             if len(cap_pts) >= 12:
@@ -561,27 +573,25 @@ def enrich_item_with_graspgen(
             else:
                 cap_xy = (cx, cy)
 
-            adapted = convert_graspgen_to_litegrip(
-                gg_resp.grasps_cam,
-                gg_resp.confidences,
-                t_base_cam,
-                convention="pad_tcp",
-                support_z_m=item.table_z_m,
-                min_tip_clearance_m=0.0015,
-                max_tilt_deg=float(tall_bottle_max_tilt_deg),
-                min_confidence=float(graspgen_min_confidence),
-                expected_center_xy=cap_xy,
-                max_xy_offset_m=float(tall_bottle_max_xy_offset_m),
-                object_points_ref=pts_base_obj,
-                max_jaw_width_m=0.076,
-                clamp_pad_z_min_m=min_pad_z,
-                clamp_pad_z_max_m=max_pad_z,
-                verticality_weight=0.45,
-                center_weight=0.45,
-                max_candidates=12,
+            tiers = (
+                (
+                    float(tall_bottle_max_tilt_deg),
+                    max(float(graspgen_min_confidence), float(tall_bottle_min_confidence)),
+                    float(tall_bottle_max_xy_offset_m),
+                ),
+                (
+                    max(8.0, float(tall_bottle_max_tilt_deg)),
+                    max(float(graspgen_min_confidence), 0.30),
+                    max(0.020, float(tall_bottle_max_xy_offset_m)),
+                ),
+                (
+                    max(12.0, float(tall_bottle_max_tilt_deg)),
+                    float(graspgen_min_confidence),
+                    max(0.022, float(tall_bottle_max_xy_offset_m)),
+                ),
             )
-            if not adapted:
-                # Secondary fallback up to 14 deg if stochastic sampling missed <= 8 deg
+            adapted = []
+            for tier_tilt, tier_conf, tier_xy in tiers:
                 adapted = convert_graspgen_to_litegrip(
                     gg_resp.grasps_cam,
                     gg_resp.confidences,
@@ -589,18 +599,19 @@ def enrich_item_with_graspgen(
                     convention="pad_tcp",
                     support_z_m=item.table_z_m,
                     min_tip_clearance_m=0.0015,
-                    max_tilt_deg=max(14.0, float(tall_bottle_max_tilt_deg)),
-                    min_confidence=float(graspgen_min_confidence),
+                    max_tilt_deg=tier_tilt,
+                    min_confidence=tier_conf,
                     expected_center_xy=cap_xy,
-                    max_xy_offset_m=max(0.022, float(tall_bottle_max_xy_offset_m)),
+                    max_xy_offset_m=tier_xy,
                     object_points_ref=pts_base_obj,
                     max_jaw_width_m=0.076,
                     clamp_pad_z_min_m=min_pad_z,
                     clamp_pad_z_max_m=max_pad_z,
-                    verticality_weight=0.45,
-                    center_weight=0.45,
+                    prioritize_vertical_tilt=True,
                     max_candidates=12,
                 )
+                if adapted:
+                    break
         else:
             adapted = convert_graspgen_to_litegrip(
                 gg_resp.grasps_cam,
@@ -629,6 +640,254 @@ def enrich_item_with_graspgen(
             graspgen_candidates=(),
             grasp_source=f"pca_fallback({exc.__class__.__name__})",
         ), time.perf_counter() - t0
+
+
+def _deduplicate_detected_items(
+    items: Sequence[DetectedItem],
+    *,
+    iou_thresh: float = 0.38,
+    containment_thresh: float = 0.65,
+) -> list[DetectedItem]:
+    """Deduplicates overlapping valid detections from multi-prompt / open-vocab SAM 3 scans.
+
+    When one valid object mask strictly contains a smaller sub-part mask (e.g. full bottle
+    vs cap-only mask, ``area_big >= 1.6 * area_small`` and containment ``>= 0.70``), keeps
+    the fuller object mask; otherwise keeps the higher-confidence detection.
+    """
+    if len(items) <= 1:
+        return list(items)
+
+    ordered = sorted(items, key=lambda x: (-x.score, -x.area_px))
+    kept: list[DetectedItem] = []
+    for cand in ordered:
+        m_c = cand.mask_bool
+        if m_c is None:
+            kept.append(cand)
+            continue
+        area_c = int(np.count_nonzero(m_c))
+        if area_c == 0:
+            continue
+
+        merged_idx: int | None = None
+        replace_existing = False
+        for idx, prev in enumerate(kept):
+            m_p = prev.mask_bool
+            if m_p is None:
+                continue
+            inter = int(np.count_nonzero(m_c & m_p))
+            if inter == 0:
+                continue
+            area_p = int(np.count_nonzero(m_p))
+            union = area_c + area_p - inter
+            iou = float(inter) / float(max(1, union))
+            cont = float(inter) / float(max(1, min(area_c, area_p)))
+            if iou >= iou_thresh or cont >= containment_thresh:
+                merged_idx = idx
+                # Prefer fuller object mask if cand strictly contains a sub-part mask prev
+                if area_c >= 1.6 * area_p and cont >= 0.70:
+                    replace_existing = True
+                break
+
+        if merged_idx is None:
+            kept.append(cand)
+        elif replace_existing:
+            kept[merged_idx] = cand
+
+    kept.sort(key=lambda x: (-x.score, -x.area_px))
+    return kept
+
+
+_NON_OBJECT_VLM_KEYWORDS: tuple[str, ...] = (
+    "qr code",
+    "qrcode",
+    "barcode",
+    "mousepad",
+    "mouse pad",
+    "robot",
+    "mounting plate",
+    "base plate",
+    "tabletop",
+    "background",
+)
+
+
+def classify_items_with_qwen(
+    rgb: np.ndarray,
+    items: Sequence[DetectedItem],
+    boxes: Mapping[str, DetectedBox],
+    qwen_client: QwenVLMRemoteClient,
+    *,
+    box_descriptions: Mapping[str, str] | None = None,
+    user_instruction: str | None = None,
+    semantic_cache: list[dict[str, Any]] | None = None,
+    box_history: dict[str, list[str]] | None = None,
+    box_themes_out: dict[str, str] | None = None,
+    cache_radius_m: float = 0.045,
+    tile_size: int = 224,
+    allow_vlm_call: bool = True,
+) -> tuple[list[DetectedItem], float, np.ndarray | None]:
+    """Classifies segmented items open-vocab via Thor Qwen3.5-9B and assigns target boxes.
+
+    When ``box_descriptions`` and ``user_instruction`` are omitted, Qwen3.5-9B receives
+    ONLY physical container geometry (live RGB-D span & rim depth, zero item-type priors)
+    and autonomously invents semantic clusters to partition arbitrary tabletop items across
+    the available boxes. Self-discovered ``box_themes`` and ``box_history`` are persisted
+    so any newly appearing item remains consistent with prior assignments, while already-
+    seen XY positions reuse ``semantic_cache`` with ``0.000 s`` VLM overhead.
+    """
+    if not items:
+        return [], 0.0, None
+
+    from conveyor_sorting.perception.qwen_vlm_client import DEFAULT_BOX_DESCRIPTIONS
+
+    custom_descs = {str(k): str(v) for k, v in (box_descriptions or {}).items()}
+    active_keys = list(boxes.keys()) if boxes else list(custom_descs.keys() or DEFAULT_BOX_DESCRIPTIONS.keys())
+    active_box_descs: dict[str, str] = {}
+    for bk in active_keys:
+        bks = str(bk)
+        if bks in custom_descs:
+            active_box_descs[bks] = custom_descs[bks]
+        elif bks in boxes:
+            bx = boxes[bks]
+            sx_cm = float(bx.span_xy_m[0]) * 100.0
+            sy_cm = float(bx.span_xy_m[1]) * 100.0
+            depth_cm = max(2.0, (float(bx.rim_z_m) - float(bx.center_base[2])) * 100.0)
+            active_box_descs[bks] = (
+                f"{bks.replace('_', ' ')} physical container "
+                f"(measured footprint ~{sx_cm:.0f}x{sy_cm:.0f} cm, wall height ~{depth_cm:.0f} cm; "
+                "no predefined item type)"
+            )
+        else:
+            active_box_descs[bks] = DEFAULT_BOX_DESCRIPTIONS.get(
+                bks, f"{bks.replace('_', ' ')} physical container (no predefined item type)"
+            )
+
+    # 1. Partition into XY-cached items vs uncached items needing VLM inference
+    resolved: dict[int, DetectedItem | None] = {}
+    uncached_positions: list[int] = []
+    uncached_items: list[DetectedItem] = []
+
+    for pos, it in enumerate(items):
+        cx, cy = float(it.center_base[0]), float(it.center_base[1])
+        hit: dict[str, Any] | None = None
+        if semantic_cache:
+            best_d = float(cache_radius_m) + 1e-9
+            for entry in semantic_cache:
+                ex, ey = float(entry["xy"][0]), float(entry["xy"][1])
+                d = float(np.hypot(cx - ex, cy - ey))
+                if d < best_d:
+                    tb = str(entry.get("target_box", ""))
+                    if tb == "" or tb in active_box_descs:
+                        best_d = d
+                        hit = entry
+        if hit is not None:
+            tb = str(hit.get("target_box", ""))
+            if tb:
+                resolved[pos] = replace(
+                    it,
+                    label=str(hit.get("label", it.label)),
+                    target_box_key=tb,
+                    vlm_category=str(hit.get("category", "")),
+                    vlm_confidence=float(hit.get("confidence", 0.0)),
+                )
+            else:
+                # Previously confirmed non-object / background skip
+                resolved[pos] = None
+        else:
+            uncached_positions.append(pos)
+            uncached_items.append(it)
+
+    wall_s = 0.0
+    som_montage_rgb: np.ndarray | None = None
+
+    # 2. Single Set-of-Mark VLM call for all uncached objects (disabled on verify scans!)
+    if uncached_items and allow_vlm_call:
+        som_objects = [
+            (idx_1b, it.mask_bool, it.centroid_uv)
+            for idx_1b, it in enumerate(uncached_items, start=1)
+        ]
+        object_hints: dict[int, str] = {}
+        for idx_1b, it in enumerate(uncached_items, start=1):
+            h_cm = float(it.height_m) * 100.0
+            w_cm = float(it.width_minor_m) * 100.0
+            l_cm = float(it.width_major_m) * 100.0
+            if h_cm >= 10.0:
+                shape = "tall upright object (e.g. bottle/tube/container)"
+            elif h_cm >= 4.0:
+                shape = "3D standing/bulky object"
+            elif w_cm <= 2.6 and l_cm >= 8.0:
+                shape = "slim elongated flat object (e.g. pen/knife/tool)"
+            else:
+                shape = "low-profile object"
+            object_hints[idx_1b] = f"h={h_cm:.1f}cm, size={w_cm:.1f}x{l_cm:.1f}cm ({shape})"
+
+        batch = qwen_client.classify_and_route_batch(
+            rgb,
+            som_objects,
+            active_box_descs,
+            user_instruction=user_instruction,
+            box_history=box_history,
+            object_hints=object_hints,
+            tile_size=tile_size,
+        )
+        wall_s = float(batch.wall_ms) / 1000.0
+        som_montage_rgb = batch.som_montage_rgb
+        if box_themes_out is not None and batch.box_themes:
+            box_themes_out.update(batch.box_themes)
+
+        cats_by_box: dict[str, list[str]] = {}
+        for idx_1b, (pos, it) in enumerate(zip(uncached_positions, uncached_items), start=1):
+            cls = batch.classifications.get(idx_1b)
+            cx, cy = float(it.center_base[0]), float(it.center_base[1])
+            if cls is None:
+                resolved[pos] = None
+                continue
+            name_lc = cls.object_name.lower()
+            is_non_object = any(kw in name_lc for kw in _NON_OBJECT_VLM_KEYWORDS)
+            tb = (
+                ""
+                if is_non_object
+                else (cls.target_box if cls.target_box in active_box_descs else "")
+            )
+            if semantic_cache is not None:
+                semantic_cache.append(
+                    {
+                        "xy": (cx, cy),
+                        "label": cls.object_name,
+                        "category": cls.category,
+                        "target_box": tb,
+                        "confidence": cls.confidence,
+                    }
+                )
+            if tb:
+                if cls.category and cls.category not in cats_by_box.setdefault(tb, []):
+                    cats_by_box[tb].append(cls.category)
+                if box_history is not None:
+                    tag = f"{cls.object_name} ({cls.category})" if cls.category else cls.object_name
+                    hist_list = box_history.setdefault(tb, [])
+                    if tag not in hist_list:
+                        hist_list.append(tag)
+                resolved[pos] = replace(
+                    it,
+                    label=cls.object_name,
+                    target_box_key=tb,
+                    vlm_category=cls.category,
+                    vlm_confidence=cls.confidence,
+                )
+            else:
+                resolved[pos] = None
+
+        if box_themes_out is not None:
+            for bk, cats in cats_by_box.items():
+                if bk not in box_themes_out and cats:
+                    box_themes_out[bk] = " / ".join(cats)
+
+    routed: list[DetectedItem] = []
+    for pos in range(len(items)):
+        cand = resolved.get(pos)
+        if cand is not None:
+            routed.append(cand)
+    return routed, wall_s, som_montage_rgb
 
 
 def detect_items_and_boxes_rgbd_with_stats(
@@ -670,12 +929,14 @@ def detect_items_and_boxes_rgbd_with_stats(
     pts[valid] = cal.pixel_depth_to_base(u_grid[valid], v_grid[valid], depth_m[valid])
 
     x_lo, x_hi, y_lo, y_hi = roi_base_xy
+    # Exclude robot arm base mounting plate region (x > 0.02 m, y < 0.14 m) from workspace ROI
     in_roi = (
         valid
         & (pts[..., 0] >= x_lo)
         & (pts[..., 0] <= x_hi)
         & (pts[..., 1] >= y_lo)
         & (pts[..., 1] <= y_hi)
+        & ~((pts[..., 0] > 0.02) & (pts[..., 1] < 0.14))
     )
     if int(np.count_nonzero(in_roi)) < 500:
         dt = time.perf_counter() - t_total0
@@ -715,16 +976,47 @@ def detect_items_and_boxes_rgbd_with_stats(
     if sam3_client is None:
         raise RuntimeError("Multi-box semantic sorting requires a Thor SAM 3 client.")
 
+    open_vocab_mode = any(v == "" for v in item_route_lc.values())
+    roi_ys, roi_xs = np.where(in_roi)
+    roi_crop_xyxy = [
+        max(0, int(roi_xs.min()) - 16),
+        max(0, int(roi_ys.min()) - 16),
+        min(w, int(roi_xs.max()) + 16),
+        min(h, int(roi_ys.max()) + 16),
+    ]
     t_s0 = time.perf_counter()
     try:
-        resp = sam3_client.segment(
-            rgb,
-            prompts=all_prompts,
-            score_threshold=0.25,
-            deduplicate_iou=0.45,
-            min_area_px=200,
-            return_masks=True,
-        )
+        if open_vocab_mode:
+            # Server-side grouped within-concept NMS: deduplicates overlapping masks across
+            # open-vocab item prompts on Thor BEFORE PNG encoding while isolating box groups
+            # so generic "object" never suppresses white_box / brown_box masks.
+            concept_prompts: dict[str, list[str]] = {
+                "item": [p.strip() for p in item_prompt_to_box if p.strip()],
+            }
+            for bkey, bprompts in box_prompts_by_key.items():
+                bp_clean = [bp.strip() for bp in bprompts if bp.strip()]
+                if bp_clean:
+                    concept_prompts[f"box:{bkey}"] = bp_clean
+            resp = sam3_client.segment(
+                rgb,
+                concept_prompts=concept_prompts,
+                score_threshold=0.25,
+                deduplicate_iou=0.45,
+                dedup_within_concept=True,
+                min_area_px=200,
+                crop_xyxy=roi_crop_xyxy,
+                return_masks=True,
+            )
+        else:
+            resp = sam3_client.segment(
+                rgb,
+                prompts=all_prompts,
+                score_threshold=0.25,
+                deduplicate_iou=0.45,
+                min_area_px=200,
+                crop_xyxy=roi_crop_xyxy,
+                return_masks=True,
+            )
         sam3_wall_s = time.perf_counter() - t_s0
         sam3_server_timing_ms = dict(resp.timing_ms)
         sam3_raw_count = len(resp.detections)
@@ -797,9 +1089,20 @@ def detect_items_and_boxes_rgbd_with_stats(
         area_raw = int(np.count_nonzero(m_valid))
         if area_raw < 200 or area_raw > 40000:
             continue
+        # Reject masks truncated against the outer camera image frame (e.g. clipped desk
+        # grommets, tripod legs, or fixtures outside the mousepad workspace).
+        border_px = (
+            int(np.count_nonzero(m_valid[:4, :]))
+            + int(np.count_nonzero(m_valid[-4:, :]))
+            + int(np.count_nonzero(m_valid[:, :4]))
+            + int(np.count_nonzero(m_valid[:, -4:]))
+        )
+        if border_px >= 8:
+            continue
         i_pts_all = pts[m_valid]
         i_h_all = i_pts_all[:, 2] - z_table
         h95 = float(np.percentile(i_h_all, 95))
+        h50 = float(np.median(i_h_all))
         # Reject objects sitting off the raised platform (e.g. on the lower green desk, h95 < -5 mm)
         if h95 < min_item_height_m or h95 > max_item_height_m:
             continue
@@ -848,7 +1151,9 @@ def detect_items_and_boxes_rgbd_with_stats(
             cy = 0.55 * float(ray_pt[1]) + 0.45 * cy_d
             local_z_tbl = z_table
 
-        # Exclude items already sitting inside ANY detected drop box
+        # Exclude robot mounting base area and items already sitting inside ANY detected drop box
+        if cx > 0.02 and cy < 0.14:
+            continue
         inside_any_box = False
         for bx_obj in boxes.values():
             bx, by = float(bx_obj.center_base[0]), float(bx_obj.center_base[1])
@@ -885,7 +1190,12 @@ def detect_items_and_boxes_rgbd_with_stats(
             target_box_key=target_bkey,
             mask_bool=m_valid.copy(),
         )
-        if graspgen_client is not None:
+        items.append(det_item)
+
+    items = _deduplicate_detected_items(items)
+    if graspgen_client is not None:
+        enriched: list[DetectedItem] = []
+        for det_item in items:
             det_item, gg_dt = enrich_item_with_graspgen(
                 det_item,
                 depth_m,
@@ -895,7 +1205,8 @@ def detect_items_and_boxes_rgbd_with_stats(
                 graspgen_min_confidence=graspgen_min_confidence,
             )
             graspgen_wall_s += gg_dt
-        items.append(det_item)
+            enriched.append(det_item)
+        items = enriched
 
     items.sort(key=lambda x: (-x.score, -x.area_px))
     total_s = time.perf_counter() - t_total0
@@ -964,6 +1275,7 @@ class PickPlaceBoxController:
         dt_s: float = CONTROL_PERIOD_S,
         max_joint_speed_rad_s: float = 0.65,
         sam3_url: str | None = None,
+        qwen_url: str | None = None,
         graspgen_url: str | None = None,
         box_xy_override: tuple[float, float] | None = None,
         box_rim_z_override: float | None = None,
@@ -990,6 +1302,11 @@ class PickPlaceBoxController:
             from conveyor_sorting.perception.sam3_client import SAM3RemoteClient
 
             self.sam3_client = SAM3RemoteClient(sam3_url, encode_fmt="jpeg", timeout_s=15.0)
+        self.qwen_client = None
+        if qwen_url:
+            from conveyor_sorting.perception.qwen_vlm_client import QwenVLMRemoteClient
+
+            self.qwen_client = QwenVLMRemoteClient(qwen_url, timeout_s=90.0)
         self.graspgen_client = None
         if graspgen_url:
             from conveyor_sorting.perception.graspgen_client import GraspGenRemoteClient

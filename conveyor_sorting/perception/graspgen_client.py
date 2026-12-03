@@ -144,6 +144,7 @@ def convert_graspgen_to_litegrip(
     clamp_pad_z_max_m: float | None = None,
     verticality_weight: float = 0.25,
     center_weight: float = 0.25,
+    prioritize_vertical_tilt: bool = False,
     max_candidates: int = 16,
 ) -> list[LiteGripGraspCandidate]:
     """Transforms GraspGen camera-frame Panda grasps into ranked LiteGrip SE(3) candidates.
@@ -317,18 +318,31 @@ def convert_graspgen_to_litegrip(
         rot_0 = r_panda @ r_fixed_0
         rot_1 = r_panda @ r_fixed_1
 
-        # Composite score: confidence + mild preference for steeper top-down + proximity to center
-        vert_term = 1.0 - (tilt_deg / max(1.0, float(max_tilt_deg)))
-        center_term = (
-            max(0.0, 1.0 - xy_dist / max(1e-3, float(max_xy_offset_m)))
-            if expected_center_xy is not None
-            else 0.0
-        )
-        rank_score = (
-            conf
-            + float(verticality_weight) * vert_term
-            + float(center_weight) * center_term
-        )
+        if expected_center_xy is not None:
+            xy_dist = float(
+                np.hypot(p_pad[0] - float(expected_center_xy[0]), p_pad[1] - float(expected_center_xy[1]))
+            )
+            if xy_dist > float(max_xy_offset_m):
+                continue
+
+        if prioritize_vertical_tilt:
+            # Tall standing bottle mode: verticality (`tilt_deg`) strictly dominates over
+            # confidence (1 deg penalty = 1.0 >> full [0, 1] confidence weight 0.15), while
+            # cap-center proximity (`xy_dist`, 0.40 per cm) and confidence break ties.
+            rank_score = -float(tilt_deg) - 40.0 * float(xy_dist) + 0.15 * float(conf)
+        else:
+            # Composite score: confidence + mild preference for steeper top-down + proximity to center
+            vert_term = 1.0 - (tilt_deg / max(1.0, float(max_tilt_deg)))
+            center_term = (
+                max(0.0, 1.0 - xy_dist / max(1e-3, float(max_xy_offset_m)))
+                if expected_center_xy is not None
+                else 0.0
+            )
+            rank_score = (
+                conf
+                + float(verticality_weight) * vert_term
+                + float(center_weight) * center_term
+            )
 
         out.append(
             LiteGripGraspCandidate(

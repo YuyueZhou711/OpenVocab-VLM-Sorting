@@ -331,24 +331,49 @@ def test_enrich_item_with_graspgen_tall_bottle_vertical_cap_preference():
         np.array([0.0, 0.0, -1.0]),
         np.array([1.0, 0.0, 0.0]),
     )
-    # 3) Clean 4 deg vertical grasp 0.4 cm from cap center (MUST win!)
-    t4 = np.deg2rad(4.0)
-    g_clean = t_cb @ _make_panda_root_from_tcp(
+    # 3) High-conf 3.8 deg grasp inside Tier 1 (should lose to 1.5 deg despite higher conf!)
+    t38 = np.deg2rad(3.8)
+    g_t38 = t_cb @ _make_panda_root_from_tcp(
         cap_center + np.array([0.004, 0.0, 0.0]),
-        np.array([np.sin(t4), 0.0, -np.cos(t4)]),
+        np.array([np.sin(t38), 0.0, -np.cos(t38)]),
+        np.array([0.0, 1.0, 0.0]),
+    )
+    # 4) Low-conf noise grasp (conf=0.22 < 0.35 Tier 1 threshold, even at 0.5 deg -> rejected in Tier 1!)
+    t05 = np.deg2rad(0.5)
+    g_noise = t_cb @ _make_panda_root_from_tcp(
+        cap_center + np.array([0.002, 0.0, 0.0]),
+        np.array([np.sin(t05), 0.0, -np.cos(t05)]),
+        np.array([0.0, 1.0, 0.0]),
+    )
+    # 5) High-conf 7.5 deg Tier 2 grasp (excluded while Tier 1 <=4 deg exists!)
+    t75 = np.deg2rad(7.5)
+    g_t75 = t_cb @ _make_panda_root_from_tcp(
+        cap_center + np.array([0.003, 0.0, 0.0]),
+        np.array([np.sin(t75), 0.0, -np.cos(t75)]),
+        np.array([0.0, 1.0, 0.0]),
+    )
+    # 6) Clean 1.5 deg vertical grasp (conf=0.58 >= 0.35) -> MUST rank #1 above t=3.8 deg (conf=0.95)!
+    t15_v = np.deg2rad(1.5)
+    g_best = t_cb @ _make_panda_root_from_tcp(
+        cap_center + np.array([0.004, 0.0, 0.0]),
+        np.array([np.sin(t15_v), 0.0, -np.cos(t15_v)]),
         np.array([0.0, 1.0, 0.0]),
     )
 
     class _MockGG:
+        def __init__(self, gs, cs):
+            self._gs = gs
+            self._cs = cs
+
         def predict_from_points(self, pts, **_kw):
             assert len(pts) >= 24
             return GraspGenResponse(
                 gripper_name="franka_panda",
-                grasps_cam=np.stack([g_tilt15, g_far, g_clean], axis=0),
-                confidences=np.array([0.96, 0.95, 0.82]),
+                grasps_cam=np.stack(self._gs, axis=0),
+                confidences=np.array(self._cs),
                 object_center_cam=np.mean(pts, axis=0),
                 num_object_points=len(pts),
-                num_raw_grasps=3,
+                num_raw_grasps=len(self._gs),
                 collision_filtered=False,
                 timing_ms={},
             )
@@ -368,11 +393,29 @@ def test_enrich_item_with_graspgen_tall_bottle_vertical_cap_preference():
         target_box_key="brown_box",
         mask_bool=mask,
     )
-    enriched, _ = enrich_item_with_graspgen(item, depth_m, cal, _MockGG())
+    # Case A: Tier 1 (<= 4 deg, conf >= 0.35) active -> 1.5 deg (0.58) beats 3.8 deg (0.95) & drops noise/7.5 deg
+    enriched, _ = enrich_item_with_graspgen(
+        item,
+        depth_m,
+        cal,
+        _MockGG([g_tilt15, g_far, g_t38, g_noise, g_t75, g_best], [0.96, 0.95, 0.95, 0.22, 0.94, 0.58]),
+    )
     assert enriched.grasp_source == "graspgen"
-    assert len(enriched.graspgen_candidates) == 1
-    assert enriched.graspgen_candidates[0].tilt_deg <= 8.0
-    assert np.isclose(enriched.graspgen_candidates[0].confidence, 0.82)
+    assert len(enriched.graspgen_candidates) == 2
+    assert enriched.graspgen_candidates[0].tilt_deg < 2.0
+    assert np.isclose(enriched.graspgen_candidates[0].confidence, 0.58)
+    assert enriched.graspgen_candidates[1].tilt_deg <= 4.0
+
+    # Case B: No <= 4 deg valid candidate -> gracefully falls back to Tier 2 (<= 8 deg, conf >= 0.30)
+    enriched_t2, _ = enrich_item_with_graspgen(
+        item,
+        depth_m,
+        cal,
+        _MockGG([g_tilt15, g_far, g_noise, g_t75], [0.96, 0.95, 0.22, 0.94]),
+    )
+    assert enriched_t2.grasp_source == "graspgen"
+    assert len(enriched_t2.graspgen_candidates) == 1
+    assert 4.0 < enriched_t2.graspgen_candidates[0].tilt_deg <= 8.0
 
 
 def test_execute_plan_aborts_immediately_on_empty_grasp_at_lift():

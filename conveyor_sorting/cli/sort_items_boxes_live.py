@@ -8,6 +8,7 @@ continuous camera-view H.264 MP4 recording, and per-phase timing reports.
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 from pathlib import Path
 import subprocess
@@ -18,6 +19,11 @@ from typing import Any
 import cv2
 import numpy as np
 
+from conveyor_sorting.perception.qwen_vlm_client import (
+    DEFAULT_BOX_DESCRIPTIONS,
+    DEFAULT_OPEN_VOCAB_ITEM_PROMPTS,
+    DEFAULT_QWEN_SERVER_URL,
+)
 from litearm_sim2real.constants import (
     ARM_JOINTS,
     CONTROL_PERIOD_S,
@@ -32,6 +38,7 @@ from litearm_sim2real.pick_place_box import (
     DetectedBox,
     DetectedItem,
     PickPlaceBoxController,
+    classify_items_with_qwen,
     detect_items_and_boxes_rgbd_with_stats,
     enrich_item_with_graspgen,
 )
@@ -47,6 +54,31 @@ DEFAULT_SORT_RULES = [
     "marker pen,pen,ballpoint pen,pencil,box cutter,blue utility knife -> white_box:white box",
     "paper cup,white cup,small cup,cup,bottle,drink bottle,plastic bottle,small container -> brown_box:cardboard box,brown cardboard box",
 ]
+
+DEFAULT_BOX_PROMPTS: dict[str, tuple[str, ...]] = {
+    "white_box": ("white box",),
+    "brown_box": ("cardboard box", "brown cardboard box"),
+}
+
+
+def _parse_key_values(entries: list[str] | None, *, split_values: bool) -> dict[str, Any]:
+    """Parses repeatable `'box_key:value'` CLI arguments."""
+    out: dict[str, Any] = {}
+    if not entries:
+        return out
+    for raw in entries:
+        if ":" not in raw:
+            raise ValueError(f"Expected 'box_key:value', got {raw!r}")
+        k, v = raw.split(":", 1)
+        k = k.strip()
+        v = v.strip()
+        if not k or not v:
+            raise ValueError(f"Empty key or value in {raw!r}")
+        if split_values:
+            out[k] = tuple(s.strip() for s in v.split(",") if s.strip())
+        else:
+            out[k] = v
+    return out
 
 
 def _parse_sort_rules(rules: list[str]) -> tuple[dict[str, str], dict[str, tuple[str, ...]]]:
@@ -149,9 +181,14 @@ def _annotate_sorting_scene(
                 2,
             )
             gg_tag = f" [{getattr(it, 'grasp_source', 'pca')}]"
+        vlm_tag = (
+            f" [{it.vlm_category}:{it.vlm_confidence:.2f}]"
+            if getattr(it, "vlm_category", "")
+            else ""
+        )
         cv2.putText(
             vis,
-            f"#{idx} {it.label} -> {it.target_box_key} ({it.center_base[0]:.3f},{it.center_base[1]:.3f}) "
+            f"#{idx} {it.label}{vlm_tag} -> {it.target_box_key} ({it.center_base[0]:.3f},{it.center_base[1]:.3f}) "
             f"h={it.height_m*100:.1f}cm w={it.width_minor_m*100:.1f}cm{gg_tag}",
             (max(10, uv[0] - 180), max(28, uv[1] - 16)),
             cv2.FONT_HERSHEY_SIMPLEX,
@@ -227,13 +264,26 @@ def _save_video_and_sheet(
 
 
 def _print_timing_table(report: dict[str, Any]) -> None:
+    use_qwen = bool(report.get("use_qwen", False))
+    use_gg = bool(report.get("use_graspgen", False))
+    stack_parts = ["SAM 3"]
+    if use_qwen:
+        stack_parts.append("Qwen3.5-9B open-vocab")
+    if use_gg:
+        stack_parts.append("GraspGen 6-DoF")
     print("\n================ AUTONOMOUS MULTI-BOX SORTING SUMMARY ================")
-    print("Runtime Gemini intervention : 0.000 s (100% standalone SAM 3 + control)")
+    print(f"Runtime cloud intervention  : 0.000 s (100% local Thor {' + '.join(stack_parts)})")
     print(f"Hardware connect & warmup   : {report['hardware_init_s']:.3f} s")
-    hdr = (
-        f"{'Cycle':<6} {'Item -> Box':<30} {'SAM3':>7} {'RGB-D':>7} "
-        f"{'IK':>6} {'Motion':>8} {'Verify':>7} {'Total':>8} {'Status':<8}"
-    )
+    if use_qwen:
+        hdr = (
+            f"{'Cycle':<6} {'Item -> Box':<30} {'SAM3':>7} {'Qwen':>7} {'RGB-D':>7} "
+            f"{'IK':>6} {'Motion':>8} {'Verify':>7} {'Total':>8} {'Status':<8}"
+        )
+    else:
+        hdr = (
+            f"{'Cycle':<6} {'Item -> Box':<30} {'SAM3':>7} {'RGB-D':>7} "
+            f"{'IK':>6} {'Motion':>8} {'Verify':>7} {'Total':>8} {'Status':<8}"
+        )
     print(hdr)
     print("-" * len(hdr))
     for c in report["cycles"]:
@@ -248,12 +298,21 @@ def _print_timing_table(report: dict[str, Any]) -> None:
             status = "OK"
         else:
             status = "MISS"
-        print(
-            f"#{c['cycle']:<5} {route:<30} "
-            f"{t['sam3_wall_s']:>6.3f}s {t['rgbd_localize_s']:>6.3f}s "
-            f"{t['ik_plan_s']:>5.3f}s {t['motion_s']:>7.3f}s "
-            f"{t['verify_s']:>6.3f}s {t['cycle_total_s']:>7.3f}s {status:<8}"
-        )
+        if use_qwen:
+            print(
+                f"#{c['cycle']:<5} {route:<30} "
+                f"{t['sam3_wall_s']:>6.3f}s {t.get('qwen_wall_s', 0.0):>6.3f}s "
+                f"{t['rgbd_localize_s']:>6.3f}s "
+                f"{t['ik_plan_s']:>5.3f}s {t['motion_s']:>7.3f}s "
+                f"{t['verify_s']:>6.3f}s {t['cycle_total_s']:>7.3f}s {status:<8}"
+            )
+        else:
+            print(
+                f"#{c['cycle']:<5} {route:<30} "
+                f"{t['sam3_wall_s']:>6.3f}s {t['rgbd_localize_s']:>6.3f}s "
+                f"{t['ik_plan_s']:>5.3f}s {t['motion_s']:>7.3f}s "
+                f"{t['verify_s']:>6.3f}s {t['cycle_total_s']:>7.3f}s {status:<8}"
+            )
     print("-" * len(hdr))
     if report.get("final_return_s", 0.0) > 0.0:
         print(f"Final return to q_start     : {report['final_return_s']:.3f} s")
@@ -271,6 +330,30 @@ def main() -> int:
     p.add_argument("--out-dir", type=Path, default=Path("outputs/sorting"))
     p.add_argument("--sam3-url", type=str, default="http://192.168.55.1:8765")
     p.add_argument("--camera-url", type=str, default="http://192.168.55.1:8766")
+    p.add_argument(
+        "--use-qwen",
+        action="store_true",
+        help="Enable Thor Qwen3.5-9B (:8767) open-vocabulary recognition & box routing (bypasses DEFAULT_SORT_RULES)",
+    )
+    p.add_argument("--qwen-url", type=str, default=DEFAULT_QWEN_SERVER_URL)
+    p.add_argument(
+        "--vlm-instruction",
+        type=str,
+        default="",
+        help="Optional natural-language sorting instruction passed to Qwen3.5-9B when --use-qwen is active.",
+    )
+    p.add_argument(
+        "--box-prompt",
+        action="append",
+        default=None,
+        help="Repeatable box SAM 3 prompt override for --use-qwen: 'box_key:prompt1,prompt2'",
+    )
+    p.add_argument(
+        "--box-desc",
+        action="append",
+        default=None,
+        help="Repeatable box semantic description override for --use-qwen: 'box_key:description'",
+    )
     p.add_argument("--use-graspgen", action="store_true", help="Enable Thor GraspGen 6-DoF grasp planning (:8768)")
     p.add_argument("--graspgen-url", type=str, default="http://192.168.55.1:8768")
     p.add_argument(
@@ -278,6 +361,14 @@ def main() -> int:
         type=float,
         default=5.0,
         help="Abort transit & retry immediately if gripper |force_n| < threshold at lift (<=0 disables)",
+    )
+    p.add_argument(
+        "--fast-chain",
+        action="store_true",
+        help=(
+            "Trust lift gripper force check and skip mid-cycle SAM 3 verify between known static "
+            "items (0.0 s verify pause between items; performs 1 final check at OBSERVE_POSE_Q after last item)."
+        ),
     )
     p.add_argument(
         "--sort-rule",
@@ -333,8 +424,27 @@ def main() -> int:
         else -0.02
     )
 
-    rules = args.sort_rule if args.sort_rule else list(DEFAULT_SORT_RULES)
-    item_to_box, box_prompts_by_key = _parse_sort_rules(rules)
+    # Only pass custom box descriptions if explicitly specified by the user; otherwise
+    # leave None so Qwen3.5-9B receives pure RGB-D physical dimensions with ZERO item priors!
+    custom_box_descriptions: dict[str, str] | None = (
+        _parse_key_values(args.box_desc, split_values=False) if args.box_desc else None
+    )
+
+    if args.use_qwen:
+        # Open-vocabulary mode: SAM 3 discovers physical objects class-agnostically and
+        # Qwen3.5-9B autonomously recognizes & routes each object without DEFAULT_SORT_RULES.
+        rules: list[str] = []
+        item_to_box: dict[str, str] = {p: "" for p in DEFAULT_OPEN_VOCAB_ITEM_PROMPTS}
+        if args.sort_rule:
+            _, parsed_boxes = _parse_sort_rules(args.sort_rule)
+            box_prompts_by_key = dict(parsed_boxes)
+        else:
+            box_prompts_by_key = dict(DEFAULT_BOX_PROMPTS)
+        if args.box_prompt:
+            box_prompts_by_key.update(_parse_key_values(args.box_prompt, split_values=True))
+    else:
+        rules = args.sort_rule if args.sort_rule else list(DEFAULT_SORT_RULES)
+        item_to_box, box_prompts_by_key = _parse_sort_rules(rules)
 
     t_session0 = time.perf_counter()
     session_tag = time.strftime("%Y%m%d_%H%M%S")
@@ -355,6 +465,7 @@ def main() -> int:
         motion_time_scale=float(args.speed_scale),
         max_joint_speed_rad_s=args.max_joint_speed,
         sam3_url=args.sam3_url,
+        qwen_url=(args.qwen_url if args.use_qwen else None),
         graspgen_url=(args.graspgen_url if args.use_graspgen else None),
     )
     print(
@@ -366,9 +477,26 @@ def main() -> int:
     )
     health = ctrl.sam3_client.health()
     print(f"[sort-live] Thor SAM 3 healthy: {health}")
+    if ctrl.qwen_client is not None:
+        qwen_health = ctrl.qwen_client.health()
+        print(f"[sort-live] Thor Qwen3.5-9B healthy: {qwen_health}")
+        print(
+            f"[sort-live] Open-vocab routing active (NO DEFAULT_SORT_RULES) | "
+            f"boxes={list(box_prompts_by_key.keys())}"
+            + (f" | instruction={args.vlm_instruction!r}" if args.vlm_instruction.strip() else ""),
+            flush=True,
+        )
     if ctrl.graspgen_client is not None:
         gg_health = ctrl.graspgen_client.health()
         print(f"[sort-live] Thor GraspGen healthy: {gg_health}")
+
+    def _close_clients() -> None:
+        if ctrl.sam3_client is not None:
+            ctrl.sam3_client.close()
+        if ctrl.qwen_client is not None:
+            ctrl.qwen_client.close()
+        if ctrl.graspgen_client is not None:
+            ctrl.graspgen_client.close()
 
     if args.camera_url.strip():
         cam: Any = RemoteThorCameraDevice(args.camera_url.strip())
@@ -390,7 +518,7 @@ def main() -> int:
             dep,
             ctrl.cal.camera,
             sam3_client=ctrl.sam3_client,
-            graspgen_client=ctrl.graspgen_client,
+            graspgen_client=None if ctrl.qwen_client is not None else ctrl.graspgen_client,
             box_prompts_by_key=box_prompts_by_key,
             item_prompt_to_box=item_to_box,
             require_sam3=True,
@@ -399,17 +527,60 @@ def main() -> int:
             fixed_table_z_m=fixed_table_z,
         )
         session_dir.mkdir(parents=True, exist_ok=True)
+        if ctrl.qwen_client is not None:
+            raw_n = len(items)
+            probe_box_themes: dict[str, str] = {}
+            items, qwen_s, som_rgb = classify_items_with_qwen(
+                rgb,
+                items,
+                boxes,
+                ctrl.qwen_client,
+                box_descriptions=custom_box_descriptions,
+                user_instruction=args.vlm_instruction or None,
+                box_themes_out=probe_box_themes,
+            )
+            if som_rgb is not None:
+                som_path = session_dir / f"som_vlm_probe_{session_tag}.png"
+                cv2.imwrite(str(som_path), cv2.cvtColor(som_rgb, cv2.COLOR_RGB2BGR))
+                print(
+                    f"[sort-live] Qwen3.5-9B open-vocab classified {len(items)}/{raw_n} object(s) "
+                    f"in {qwen_s:.3f}s (SoM saved: {som_path})",
+                    flush=True,
+                )
+            if probe_box_themes:
+                print(
+                    f"[sort-live] Qwen3.5-9B autonomous box themes: {probe_box_themes}",
+                    flush=True,
+                )
+            gg_probe_s = 0.0
+            if ctrl.graspgen_client is not None and items:
+                enriched: list[DetectedItem] = []
+                for it in items:
+                    it_gg, gg_dt = enrich_item_with_graspgen(
+                        it, dep, ctrl.cal.camera, ctrl.graspgen_client
+                    )
+                    gg_probe_s += gg_dt
+                    enriched.append(it_gg)
+                items = enriched
+            pstats = replace(
+                pstats,
+                qwen_wall_s=round(qwen_s, 4),
+                graspgen_wall_s=round(pstats.graspgen_wall_s + gg_probe_s, 4),
+                total_s=round(pstats.total_s + qwen_s + gg_probe_s, 4),
+            )
         preview_path = session_dir / f"probe_{session_tag}.png"
+        probe_title = "SORTING PROBE (sam3+qwen3.5)" if ctrl.qwen_client is not None else "SORTING PROBE (sam3)"
         cv2.imwrite(
             str(preview_path),
-            _annotate_sorting_scene(rgb, items, boxes, ctrl.cal.camera, title="SORTING PROBE (sam3)"),
+            _annotate_sorting_scene(rgb, items, boxes, ctrl.cal.camera, title=probe_title),
         )
         print(f"[sort-live] Detected {len(boxes)} box(es): {list(boxes.keys())}")
         for bk, bx in boxes.items():
             print(f"  BOX {bk:10s}: xy=({bx.center_base[0]:.3f},{bx.center_base[1]:.3f}) rim_z={bx.rim_z_m:.3f}m span={tuple(round(v,3) for v in bx.span_xy_m)}")
         print(
             f"[sort-live] Detected {len(items)} item(s) "
-            f"(sam3={pstats.sam3_wall_s:.3f}s, graspgen={pstats.graspgen_wall_s:.3f}s, rgbd={pstats.rgbd_localize_s:.3f}s):"
+            f"(sam3={pstats.sam3_wall_s:.3f}s, qwen={pstats.qwen_wall_s:.3f}s, "
+            f"graspgen={pstats.graspgen_wall_s:.3f}s, rgbd={pstats.rgbd_localize_s:.3f}s):"
         )
         all_ok = len(items) > 0
         q_in = q_live
@@ -417,6 +588,11 @@ def main() -> int:
         probe_placed_z: dict[str, float] = {}
         for idx, it in enumerate(items):
             bx = boxes.get(it.target_box_key)
+            vlm_info = (
+                f" | VLM({it.vlm_category}, c={it.vlm_confidence:.2f})"
+                if it.vlm_category
+                else ""
+            )
             gg_info = ""
             if it.graspgen_candidates:
                 c0 = it.graspgen_candidates[0]
@@ -431,7 +607,7 @@ def main() -> int:
                 f"  ITEM #{idx}: {it.label:18s} -> {it.target_box_key:10s} "
                 f"xy=({it.center_base[0]:.3f},{it.center_base[1]:.3f}) "
                 f"h={it.height_m*100:.1f}cm w=({it.width_minor_m*100:.1f}x{it.width_major_m*100:.1f})cm "
-                f"yaw={np.rad2deg(it.grasp_yaw_rad):.1f}deg{gg_info}"
+                f"yaw={np.rad2deg(it.grasp_yaw_rad):.1f}deg{vlm_info}{gg_info}"
             )
             if bx is None or q_live is None:
                 print(f"    -> CANNOT PLAN (missing box {it.target_box_key!r} or arm)")
@@ -460,12 +636,12 @@ def main() -> int:
                 print(f"    -> PLAN FAIL: {exc}")
                 all_ok = False
         print(f"[sort-live] Saved preview: {preview_path}")
-        ctrl.sam3_client.close()
+        _close_clients()
         return 0 if all_ok else 1
 
     if not args.go:
         cam.close()
-        ctrl.sam3_client.close()
+        _close_clients()
         print("[sort-live] Refusing live motor execution without --go.")
         return 2
 
@@ -482,7 +658,7 @@ def main() -> int:
         follower.connect()
     except Exception:
         cam.close()
-        ctrl.sam3_client.close()
+        _close_clients()
         raise
     hw_init_s = time.perf_counter() - t_hw0
 
@@ -496,9 +672,12 @@ def main() -> int:
     final_return_s = 0.0
     moved_any = False
     known_boxes: dict[str, DetectedBox] = {}
+    vlm_semantic_cache: list[dict[str, Any]] = []
+    vlm_box_history: dict[str, list[str]] = {}
+    vlm_box_themes: dict[str, str] = {}
     placed_drops_by_box: dict[str, list[tuple[float, float]]] = {}
     placed_max_z_by_box: dict[str, float] = {}
-    cached_scan: tuple[np.ndarray, list[DetectedItem], dict[str, DetectedBox], Any, float] | None = None
+    cached_scan: tuple[np.ndarray, np.ndarray, list[DetectedItem], dict[str, DetectedBox], Any, float] | None = None
     session_error = ""
 
     def _merge_boxes_and_filter(
@@ -521,6 +700,77 @@ def main() -> int:
                 filtered.append(it)
         return filtered, merged_boxes
 
+    def _scan_and_route(
+        rgb_img: np.ndarray,
+        dep_img: np.ndarray,
+        q_arm_vec: np.ndarray,
+        tag: str,
+        *,
+        allow_qwen: bool = True,
+        skip_boxes_if_known: bool = False,
+        cache_radius_m: float = 0.045,
+    ) -> tuple[list[DetectedItem], dict[str, DetectedBox], Any]:
+        # SAM 3 detection only; GraspGen runs lazily on ONLY the single next target item.
+        active_box_prompts = {} if (skip_boxes_if_known and known_boxes) else box_prompts_by_key
+        # On verify scans in open-vocab mode, use 5 fast core prompts (~0.9 s SAM 3)
+        active_item_prompts = (
+            {p: "" for p in ("small object", "object", "item", "pen", "bottle")}
+            if (args.use_qwen and not allow_qwen)
+            else item_to_box
+        )
+        det_items, det_boxes, stats = detect_items_and_boxes_rgbd_with_stats(
+            rgb_img,
+            dep_img,
+            ctrl.cal.camera,
+            sam3_client=ctrl.sam3_client,
+            graspgen_client=None,
+            box_prompts_by_key=active_box_prompts,
+            item_prompt_to_box=active_item_prompts,
+            require_sam3=True,
+            safety=ctrl.safety,
+            q_arm=q_arm_vec,
+            fixed_table_z_m=fixed_table_z,
+        )
+        det_items, det_boxes = _merge_boxes_and_filter(det_items, det_boxes)
+        if ctrl.qwen_client is not None and det_items:
+            raw_n = len(det_items)
+            det_items, qwen_s, som_rgb = classify_items_with_qwen(
+                rgb_img,
+                det_items,
+                det_boxes,
+                ctrl.qwen_client,
+                box_descriptions=custom_box_descriptions,
+                user_instruction=args.vlm_instruction or None,
+                semantic_cache=vlm_semantic_cache,
+                box_history=vlm_box_history,
+                box_themes_out=vlm_box_themes,
+                cache_radius_m=cache_radius_m,
+                allow_vlm_call=allow_qwen,
+            )
+            if som_rgb is not None:
+                som_path = session_dir / f"som_vlm_{session_tag}_{tag}.png"
+                cv2.imwrite(str(som_path), cv2.cvtColor(som_rgb, cv2.COLOR_RGB2BGR))
+                summary_str = ", ".join(
+                    f"{it.label}[{it.vlm_category}]->{it.target_box_key}({it.vlm_confidence:.2f})"
+                    for it in det_items
+                )
+                print(
+                    f"[sort-live] Qwen3.5-9B ({tag}) classified {len(det_items)}/{raw_n} item(s) "
+                    f"in {qwen_s:.3f}s: {summary_str or '(all skipped)'}",
+                    flush=True,
+                )
+                if vlm_box_themes:
+                    print(
+                        f"[sort-live] Qwen3.5-9B autonomous box themes: {vlm_box_themes}",
+                        flush=True,
+                    )
+            stats = replace(
+                stats,
+                qwen_wall_s=round(qwen_s, 4),
+                total_s=round(stats.total_s + qwen_s, 4),
+            )
+        return det_items, det_boxes, stats
+
     try:
         for cycle_idx in range(1, max(1, int(args.max_items)) + 1):
             t_cyc0 = time.perf_counter()
@@ -538,20 +788,18 @@ def main() -> int:
                 rgb = np.asarray(meas_cam[OVERHEAD_CAM], dtype=np.uint8)
                 dep = np.asarray(meas_cam[OVERHEAD_CAM_DEPTH], dtype=np.float32)
                 capture_s = time.perf_counter() - t_cap0
-                # SAM 3 detection only during scene scan; GraspGen is called lazily below
-                # on ONLY the single next target item right before planning.
-                items, boxes, pstats = detect_items_and_boxes_rgbd_with_stats(
+                # Allow Qwen3.5-9B only on the initial tabletop scan; post-abort rescans
+                # reuse the established semantic cache (`allow_qwen=False`) so off-mat
+                # clutter never stalls for VLM or enters the pick queue mid-session.
+                is_initial_vlm_scan = (cycle_idx == 1) or (not vlm_semantic_cache)
+                items, boxes, pstats = _scan_and_route(
                     rgb,
                     dep,
-                    ctrl.cal.camera,
-                    sam3_client=ctrl.sam3_client,
-                    graspgen_client=None,
-                    box_prompts_by_key=box_prompts_by_key,
-                    item_prompt_to_box=item_to_box,
-                    require_sam3=True,
-                    safety=ctrl.safety,
-                    q_arm=q_live,
-                    fixed_table_z_m=fixed_table_z,
+                    q_live,
+                    tag=f"c{cycle_idx:02d}_scan",
+                    allow_qwen=is_initial_vlm_scan,
+                    skip_boxes_if_known=not is_initial_vlm_scan,
+                    cache_radius_m=0.045 if is_initial_vlm_scan else 0.14,
                 )
             items, boxes = _merge_boxes_and_filter(items, boxes)
 
@@ -609,11 +857,18 @@ def main() -> int:
 
             print(
                 f"[sort-live] Cycle #{cycle_idx}{' (cached)' if reused_scan else ''}: "
-                f"{target_item.label} ({target_item.center_base[0]:.3f},{target_item.center_base[1]:.3f}) "
+                f"{target_item.label}"
+                + (f"[{target_item.vlm_category}]" if target_item.vlm_category else "")
+                + f" ({target_item.center_base[0]:.3f},{target_item.center_base[1]:.3f}) "
                 f"-> {target_box.label} ({plan.drop_target_xy[0]:.3f},{plan.drop_target_xy[1]:.3f}) | "
                 f"grasp={plan.grasp_source}(c={plan.grasp_confidence:.2f}) "
                 f"sam3={0.0 if reused_scan else pstats.sam3_wall_s:.3f}s "
-                f"gg={gg_lazy_s:.3f}s ik={ik_s:.3f}s",
+                + (
+                    f"qwen={0.0 if reused_scan else pstats.qwen_wall_s:.3f}s "
+                    if ctrl.qwen_client is not None
+                    else ""
+                )
+                + f"gg={gg_lazy_s:.3f}s ik={ik_s:.3f}s",
                 flush=True,
             )
 
@@ -641,6 +896,10 @@ def main() -> int:
                 tel = follower.latest_gripper_telemetry
                 f_n = float(tel.get("force_n", 0.0))
                 pos_mm = float(tel.get("position_mm", 0.0))
+                # Empty jaws touching each other at ~0.5 mm can register ~6 N jaw-to-jaw contact;
+                # reject any closure < 2.0 mm (even the slimmest pen is >= 6-8 mm) as an empty grasp.
+                if pos_mm < 2.0:
+                    return f"empty jaws closed pos={pos_mm:.2f}mm < 2.0mm (force_n={f_n:.2f}N)"
                 if abs(f_n) < min_f:
                     return f"force_n={f_n:.2f}N < {min_f:.1f}N (pos={pos_mm:.1f}mm)"
                 return None
@@ -691,6 +950,7 @@ def main() -> int:
                         "timing_s": {
                             "capture_s": 0.0 if reused_scan else round(capture_s, 4),
                             "sam3_wall_s": 0.0 if reused_scan else round(pstats.sam3_wall_s, 4),
+                            "qwen_wall_s": 0.0 if reused_scan else round(pstats.qwen_wall_s, 4),
                             "graspgen_wall_s": round(gg_lazy_s, 4),
                             "rgbd_localize_s": 0.0 if reused_scan else round(pstats.rgbd_localize_s, 4),
                             "ik_plan_s": round(ik_s, 4),
@@ -702,68 +962,46 @@ def main() -> int:
                 )
                 if consecutive_misses >= int(args.max_consecutive_failures):
                     break
+                # Move arm to clear OBSERVE_POSE_Q before next cycle's fresh RGB-D + SAM 3 rescan
+                # so any bumped/shifted object is re-localized cleanly at its NEW 3D coordinates.
+                q_cur_ab = follower.current_arm_target_q
+                if float(np.max(np.abs(q_cur_ab - OBSERVE_POSE_Q))) > 0.05:
+                    ctrl.move_to_pose(
+                        dl,
+                        OBSERVE_POSE_Q,
+                        grip_norm=1.0,
+                        initial_q_cmd=q_cur_ab,
+                        label="abort_observe",
+                        platform_z_m=target_item.table_z_m + ctrl.gravity_sag_z_m,
+                    )
+                    time.sleep(max(0.10, 0.25 * ctrl.motion_time_scale))
                 cached_scan = None
                 continue
 
-            # A folded-back arm can hide a prior pick location from the D405.
-            # Only change viewpoint when an absent detection overlaps the robot mask.
-            # Verify scan uses SAM 3 ONLY (graspgen_client=None); GraspGen runs lazily on next target.
-            t_ver0 = time.perf_counter()
-            for at_retract in (True, False):
-                time.sleep(max(0.12, 0.35 * ctrl.motion_time_scale))
-                q_after = ctrl._read_q_arm(follower.get_measurements())
-                t_vcap0 = time.perf_counter()
-                meas_after_cam = cam.get_measurements()
-                rgb_after = np.asarray(meas_after_cam[OVERHEAD_CAM], dtype=np.uint8)
-                dep_after = np.asarray(meas_after_cam[OVERHEAD_CAM_DEPTH], dtype=np.float32)
-                vcap_s = time.perf_counter() - t_vcap0
-                items_after, boxes_after, pstats_after = detect_items_and_boxes_rgbd_with_stats(
-                    rgb_after, dep_after, ctrl.cal.camera,
-                    sam3_client=ctrl.sam3_client,
-                    graspgen_client=None,
-                    box_prompts_by_key=box_prompts_by_key,
-                    item_prompt_to_box=item_to_box,
-                    require_sam3=True, safety=ctrl.safety, q_arm=q_after,
-                    fixed_table_z_m=fixed_table_z,
-                )
-                items_after, boxes_after = _merge_boxes_and_filter(items_after, boxes_after)
-                missing = [
-                    it for it in items if not any(
-                        np.linalg.norm(it.center_base[:2] - seen.center_base[:2]) < 0.06
-                        for seen in items_after
-                    )
-                ]
-                if not missing:
-                    break
-                height, width = dep_after.shape
-                mask = ctrl.safety.build_robot_mask(
-                    q_after, 0.2, ctrl.cal.camera.k_mat, ctrl.cal.camera.base_to_pixel,
-                    width, height, radius_pad_m=0.008,
-                )
-                if not any(_overlaps_robot_mask(it, mask) for it in missing):
-                    break
-                if not at_retract:
-                    print(
-                        "[sort-live] Warning: a missing item edge still grazes OBSERVE_POSE_Q "
-                        "robot mask halo; proceeding since arm is already at clear observe pose.",
-                        flush=True,
-                    )
-                    break
-                q_cmd = follower.current_arm_target_q
-                print("[sort-live] Retract pose occludes a previous item; moving to verify.", flush=True)
-                ctrl.move_to_pose(
-                    dl, OBSERVE_POSE_Q, initial_q_cmd=q_cmd, label="verify_view",
-                    platform_z_m=target_item.table_z_m + ctrl.gravity_sag_z_m,
-                )
-            verify_s = time.perf_counter() - t_ver0
-            items_remaining = len(items_after)
-
+            # Post-drop refresh / verification:
+            # 1) Never invoke Qwen3.5-9B during verify (`allow_qwen=False`): only cached semantics
+            #    are matched so transient background/base artifacts never stall for ~12 s.
+            # 2) Pre-check FK occlusion (~5 ms) BEFORE shooting SAM 3: if retract occludes any
+            #    remaining item (or no items remain), move straight to clear OBSERVE_POSE_Q first
+            #    and shoot ONCE (eliminating wasted occluded SAM 3 + double-scan).
+            # 3) With `--fast-chain`, trust the lift gripper force check (`|force_n| >= threshold`)
+            #    and skip mid-cycle SAM 3 completely while remaining items are queued.
             orig_xy = target_item.center_base[:2]
-            still_there = any(
-                float(np.linalg.norm(it.center_base[:2] - orig_xy)) < 0.06 for it in items_after
-            )
-            removed = not still_there
-            if removed:
+            other_items = [
+                it for it in items if float(np.linalg.norm(it.center_base[:2] - orig_xy)) >= 0.04
+            ]
+            t_ver0 = time.perf_counter()
+            if args.fast_chain and other_items:
+                verify_s = 0.0
+                removed = True
+                items_after = other_items
+                boxes_after = boxes
+                pstats_after = pstats
+                rgb_after = rgb
+                dep_after = dep
+                vcap_s = 0.0
+                items_remaining = len(items_after)
+                after_path_str = ""
                 items_sorted += 1
                 consecutive_misses = 0
                 placed_drops_by_box.setdefault(target_box.label, []).append(plan.drop_target_xy)
@@ -772,22 +1010,87 @@ def main() -> int:
                     float(target_item.top_z_m),
                 )
             else:
-                consecutive_misses += 1
+                q_after = ctrl._read_q_arm(follower.get_measurements())
+                height, width = dep.shape
+                retract_mask = ctrl.safety.build_robot_mask(
+                    q_after,
+                    0.2,
+                    ctrl.cal.camera.k_mat,
+                    ctrl.cal.camera.base_to_pixel,
+                    width,
+                    height,
+                    radius_pad_m=0.008,
+                )
+                need_observe_pose = (not other_items) or any(
+                    _overlaps_robot_mask(it, retract_mask) for it in other_items
+                )
+                if need_observe_pose and float(np.max(np.abs(q_after - OBSERVE_POSE_Q))) > 0.05:
+                    q_cmd = follower.current_arm_target_q
+                    reason_obs = (
+                        "last item finished; moving to clear observe/park pose before final check"
+                        if not other_items
+                        else "retract pose occludes remaining item; moving to clear observe pose before 1-shot scan"
+                    )
+                    print(f"[sort-live] {reason_obs}.", flush=True)
+                    ctrl.move_to_pose(
+                        dl,
+                        OBSERVE_POSE_Q,
+                        initial_q_cmd=q_cmd,
+                        label="verify_view",
+                        platform_z_m=target_item.table_z_m + ctrl.gravity_sag_z_m,
+                    )
+                time.sleep(max(0.10, 0.25 * ctrl.motion_time_scale))
+                q_after = ctrl._read_q_arm(follower.get_measurements())
+                t_vcap0 = time.perf_counter()
+                meas_after_cam = cam.get_measurements()
+                rgb_after = np.asarray(meas_after_cam[OVERHEAD_CAM], dtype=np.uint8)
+                dep_after = np.asarray(meas_after_cam[OVERHEAD_CAM_DEPTH], dtype=np.float32)
+                vcap_s = time.perf_counter() - t_vcap0
+                items_after, boxes_after, pstats_after = _scan_and_route(
+                    rgb_after,
+                    dep_after,
+                    q_after,
+                    tag=f"c{cycle_idx:02d}_ver",
+                    allow_qwen=False,
+                    skip_boxes_if_known=True,
+                    cache_radius_m=0.065,
+                )
+                verify_s = time.perf_counter() - t_ver0
+                items_remaining = len(items_after)
+
+                still_there = any(
+                    float(np.linalg.norm(it.center_base[:2] - orig_xy)) < 0.06 for it in items_after
+                )
+                removed = not still_there
+                if removed:
+                    items_sorted += 1
+                    consecutive_misses = 0
+                    placed_drops_by_box.setdefault(target_box.label, []).append(plan.drop_target_xy)
+                    placed_max_z_by_box[target_box.label] = max(
+                        placed_max_z_by_box.get(target_box.label, 0.0),
+                        float(target_item.top_z_m),
+                    )
+                else:
+                    consecutive_misses += 1
+
+                after_path = session_dir / f"sort_{session_tag}_c{cycle_idx:02d}_after.png"
+                cv2.imwrite(
+                    str(after_path),
+                    _annotate_sorting_scene(
+                        rgb_after, items_after, boxes_after, ctrl.cal.camera, title=f"SORT #{cycle_idx} AFTER"
+                    ),
+                )
+                after_path_str = str(after_path)
+                all_frames.append((rgb_after, f"{banner} | verified"))
 
             cycle_total_s = time.perf_counter() - t_cyc0
-            after_path = session_dir / f"sort_{session_tag}_c{cycle_idx:02d}_after.png"
-            cv2.imwrite(
-                str(after_path),
-                _annotate_sorting_scene(
-                    rgb_after, items_after, boxes_after, ctrl.cal.camera, title=f"SORT #{cycle_idx} AFTER"
-                ),
-            )
-            all_frames.append((rgb_after, f"{banner} | verified"))
 
             cycles_report.append(
                 {
                     "cycle": cycle_idx,
                     "item_label": target_item.label,
+                    "vlm_category": target_item.vlm_category,
+                    "vlm_confidence": round(float(target_item.vlm_confidence), 3),
                     "target_box": target_box.label,
                     "pick_xy_m": [round(float(target_item.center_base[0]), 4), round(float(target_item.center_base[1]), 4)],
                     "drop_xy_m": [round(float(plan.drop_target_xy[0]), 4), round(float(plan.drop_target_xy[1]), 4)],
@@ -795,10 +1098,11 @@ def main() -> int:
                     "removed_from_pick_spot": removed,
                     "items_remaining_after": items_remaining,
                     "execution_result": res,
-                    "artifacts": {"before": str(before_path), "after": str(after_path)},
+                    "artifacts": {"before": str(before_path), "after": after_path_str},
                     "timing_s": {
                         "capture_s": 0.0 if reused_scan else round(capture_s, 4),
                         "sam3_wall_s": 0.0 if reused_scan else round(pstats.sam3_wall_s, 4),
+                        "qwen_wall_s": 0.0 if reused_scan else round(pstats.qwen_wall_s, 4),
                         "graspgen_wall_s": round(gg_lazy_s, 4),
                         "rgbd_localize_s": 0.0 if reused_scan else round(pstats.rgbd_localize_s, 4),
                         "ik_plan_s": round(ik_s, 4),
@@ -814,33 +1118,41 @@ def main() -> int:
             cached_scan = (rgb_after, dep_after, items_after, boxes_after, pstats_after, vcap_s)
 
         if moved_any and not args.no_return_start and not session_error:
-            print(
-                f"[sort-live] All items sorted; returning arm gently ({args.return_speed:.2f} rad/s) "
-                "to fixed safe park pose...",
-                flush=True,
-            )
-            t_ret0 = time.perf_counter()
-            if hasattr(cam, "start_video_stream"):
-                cam.start_video_stream()
-            try:
-                ctrl.move_to_pose(
-                    dl,
-                    FINAL_PARK_POSE_Q,
-                    grip_norm=1.0,
-                    initial_q_cmd=follower.current_arm_target_q,
-                    label="final_return_home",
-                    platform_z_m=target_item.table_z_m + ctrl.gravity_sag_z_m,
-                    max_joint_speed_rad_s=float(args.return_speed),
-                    min_duration_s=1.5,
-                )
+            q_cur_end = follower.current_arm_target_q
+            if float(np.max(np.abs(q_cur_end - FINAL_PARK_POSE_Q))) <= 0.03:
+                print("[sort-live] Arm already at fixed safe park pose; skipping redundant return move.", flush=True)
                 rgb_end = cam.get_latest_rgb_fast()
                 if rgb_end is not None:
                     for _ in range(8):
                         all_frames.append((rgb_end, "SORTING COMPLETE"))
-            finally:
-                if hasattr(cam, "stop_video_stream"):
-                    cam.stop_video_stream()
-            final_return_s = time.perf_counter() - t_ret0
+            else:
+                print(
+                    f"[sort-live] All items sorted; returning arm gently ({args.return_speed:.2f} rad/s) "
+                    "to fixed safe park pose...",
+                    flush=True,
+                )
+                t_ret0 = time.perf_counter()
+                if hasattr(cam, "start_video_stream"):
+                    cam.start_video_stream()
+                try:
+                    ctrl.move_to_pose(
+                        dl,
+                        FINAL_PARK_POSE_Q,
+                        grip_norm=1.0,
+                        initial_q_cmd=q_cur_end,
+                        label="final_return_home",
+                        platform_z_m=target_item.table_z_m + ctrl.gravity_sag_z_m,
+                        max_joint_speed_rad_s=float(args.return_speed),
+                        min_duration_s=1.5,
+                    )
+                    rgb_end = cam.get_latest_rgb_fast()
+                    if rgb_end is not None:
+                        for _ in range(8):
+                            all_frames.append((rgb_end, "SORTING COMPLETE"))
+                finally:
+                    if hasattr(cam, "stop_video_stream"):
+                        cam.stop_video_stream()
+                final_return_s = time.perf_counter() - t_ret0
     except RuntimeError as exc:
         session_error = str(exc)
         print(f"[sort-live] Session stopped: {exc}", flush=True)
@@ -849,7 +1161,7 @@ def main() -> int:
     finally:
         follower.close()
         cam.close()
-        ctrl.sam3_client.close()
+        _close_clients()
 
         raw_mp4, h264_mp4, sheet_path = _save_video_and_sheet(
             all_frames, session_dir, f"sorting_{session_tag}_full"
@@ -857,6 +1169,12 @@ def main() -> int:
         session_total_s = time.perf_counter() - t_session0
         report = {
             "session_tag": session_tag,
+            "use_qwen": bool(args.use_qwen),
+            "use_graspgen": bool(args.use_graspgen),
+            "fast_chain": bool(args.fast_chain),
+            "vlm_instruction": str(args.vlm_instruction or ""),
+            "box_descriptions": custom_box_descriptions or {},
+            "vlm_autonomous_box_themes": vlm_box_themes,
             "rules": rules,
             "fixed_table_z_m": fixed_table_z,
             "gravity_sag_z_m": gravity_sag_m,
