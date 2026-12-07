@@ -32,25 +32,25 @@
   "extrinsics_calibrated": true,
   "R_base_cam": [
     [
-      -0.4769151629960846,
-      0.8707469658945657,
-      -0.11979836680784081
+      -0.5340311902503833,
+      0.842934996301989,
+      -0.06535502925656568
     ],
     [
-      0.8784778631213325,
-      0.4766747848158102,
-      -0.03252373789369461
+      0.8446213846824092,
+      0.5353540375377663,
+      0.00328192461573491
     ],
     [
-      0.02878491462892832,
-      -0.12075127703759095,
-      -0.9922653666149978
+      0.03775452789972933,
+      -0.05344760519778701,
+      -0.9978566776454877
     ]
   ],
   "p_base_cam": [
-    -0.20685878164837543,
-    0.31346738901885646,
-    0.6717944857362541
+    -0.09497297560167907,
+    0.3106136085621469,
+    0.7005722469885761
   ],
   "offset_m": [
     0.0,
@@ -58,31 +58,31 @@
     0.0
   ],
   "xy_correction": null,
-  "depth_z_bias_m": 0.0,
+  "depth_z_bias_m": 0.00833,
   "tcp_offset": 0.1626,
   "configured_at": "2026-11-27 09:46:46",
   "note": "Fresh camera profile initialized without extrinsics. Do NOT reuse legacy D435i calibration; run hand-eye calibration after connecting LiteArm.",
-  "reproj_px": 3.4829388635965692,
-  "handeye_studio_source": "/home/hzh/Code/yam_conveyor_sorting/hardware_config/handeye_eye_to_hand_TSAI_20261127_175137.json",
-  "handeye_studio_method": "TSAI",
+  "reproj_px": 5.143589735649782,
+  "handeye_studio_source": "/home/hzh/Code/yam_conveyor_sorting/hardware_config/handeye_eye_to_hand_PARK_20261207_104914.json",
+  "handeye_studio_method": "PARK",
   "handeye_studio_metrics": {
-    "median_translation_mm": 3.4829388635965692,
-    "median_rotation_deg": 0.589709266330477,
-    "max_translation_mm": 7.268634447050395,
-    "max_rotation_deg": 1.2490587190917846,
-    "constant_frame_spread_mm": 11.524979829199474,
-    "constant_frame_spread_deg": 1.7729642925677165
+    "median_translation_mm": 5.143589735649782,
+    "median_rotation_deg": 0.6580939848336154,
+    "max_translation_mm": 7.308525131166043,
+    "max_rotation_deg": 2.0191874554454348,
+    "constant_frame_spread_mm": 13.979791500758566,
+    "constant_frame_spread_deg": 1.8849707580691553
   },
   "distortion_refinement": {
     "refined_with_distortion": false
   },
-  "finished": "2026-11-27T17:51:37+08:00",
+  "finished": "2026-12-07T10:49:14+08:00",
   "sdk_intrinsic_compensation": {
-    "z_bar_m": 0.45,
+    "z_bar_m": 0.35372891989459876,
     "dc_cam_m": [
-      0.0,
-      -0.01178427743538241,
-      0.030588025380083983
+      0.009051287585965215,
+      -0.009263199397680248,
+      0.024044153732012623
     ]
   }
 }
