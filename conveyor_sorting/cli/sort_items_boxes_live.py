@@ -38,9 +38,12 @@ from litearm_sim2real.pick_place_box import (
     DetectedBox,
     DetectedItem,
     PickPlaceBoxController,
+    PlacedBoxDrop,
     classify_items_with_qwen,
     detect_items_and_boxes_rgbd_with_stats,
     enrich_item_with_graspgen,
+    is_long_thin_for_box,
+    is_slender_thin_item,
 )
 from litearm_sim2real.real_devices import (
     LiteArmRealFollowerDevice,
@@ -396,8 +399,8 @@ def main() -> int:
     p.add_argument(
         "--fixed-table-z",
         type=float,
-        default=-0.0031,
-        help="Calibrated physical tabletop/mouse-pad surface Z in base frame (m).",
+        default=-0.0062,
+        help="Calibrated physical green tabletop surface Z in base frame (m, 3.1 mm below mousepad).",
     )
     p.add_argument(
         "--auto-table-z",
@@ -416,7 +419,7 @@ def main() -> int:
 
     fixed_table_z = None if args.auto_table_z else float(args.fixed_table_z)
     gravity_sag_m = max(0.0, float(args.gravity_sag_m))
-    # Hard safety floor enforces z_tip_cmd >= fixed_table_z + gravity_sag_m (+0.0068 m default),
+    # Hard safety floor enforces z_tip_cmd >= fixed_table_z + gravity_sag_m (-0.0012 m default),
     # matching TABLE_TIP_MARGIN_M = 0.002 m in LiteArmSafetyAndIk.
     safety_table_z = (
         fixed_table_z + gravity_sag_m - 0.0020
@@ -584,7 +587,7 @@ def main() -> int:
         )
         all_ok = len(items) > 0
         q_in = q_live
-        probe_placed_xy: dict[str, list[tuple[float, float]]] = {}
+        probe_placed_drops: dict[str, list[PlacedBoxDrop]] = {}
         probe_placed_z: dict[str, float] = {}
         for idx, it in enumerate(items):
             bx = boxes.get(it.target_box_key)
@@ -613,6 +616,10 @@ def main() -> int:
                 print(f"    -> CANNOT PLAN (missing box {it.target_box_key!r} or arm)")
                 all_ok = False
                 continue
+            reserve_thin = any(
+                other.target_box_key == bx.label and is_long_thin_for_box(other, bx)
+                for other in items[idx + 1 :]
+            )
             t0 = time.perf_counter()
             try:
                 plan = ctrl.plan_pick_and_place(
@@ -620,16 +627,25 @@ def main() -> int:
                     bx,
                     q_start=q_in,
                     end_at_unfold=True,
-                    placed_drop_xy=probe_placed_xy.get(bx.label, ()),
+                    placed_drops=probe_placed_drops.get(bx.label, ()),
+                    reserve_strip_for_thin=reserve_thin,
                     placed_max_top_z_m=probe_placed_z.get(bx.label, 0.0),
                 )
-                probe_placed_xy.setdefault(bx.label, []).append(plan.drop_target_xy)
+                probe_placed_drops.setdefault(bx.label, []).append(
+                    PlacedBoxDrop(
+                        xy=plan.drop_target_xy,
+                        quadrants=plan.drop_quadrants,
+                        is_thin=is_slender_thin_item(it),
+                        footprint_xy=plan.drop_footprint_xy,
+                    )
+                )
                 probe_placed_z[bx.label] = max(probe_placed_z.get(bx.label, 0.0), float(it.top_z_m))
                 q_in = plan.q_post_place
                 print(
                     f"    -> SAFE in {time.perf_counter()-t0:.3f}s! "
                     f"plan_src={plan.grasp_source}(conf={plan.grasp_confidence:.2f}) "
                     f"drop=({plan.drop_target_xy[0]:.3f},{plan.drop_target_xy[1]:.3f}) "
+                    f"slot={plan.drop_slot_kind}(Q={[q + 1 for q in sorted(plan.drop_quadrants)]}) "
                     f"grip_closed={plan.grip_norm_closed:.2f} skip_entry={plan.skip_unfold_entry} skip_exit={plan.skip_unfold_exit}"
                 )
             except Exception as exc:  # noqa: BLE001
@@ -675,7 +691,7 @@ def main() -> int:
     vlm_semantic_cache: list[dict[str, Any]] = []
     vlm_box_history: dict[str, list[str]] = {}
     vlm_box_themes: dict[str, str] = {}
-    placed_drops_by_box: dict[str, list[tuple[float, float]]] = {}
+    placed_drops_by_box: dict[str, list[PlacedBoxDrop]] = {}
     placed_max_z_by_box: dict[str, float] = {}
     cached_scan: tuple[np.ndarray, np.ndarray, list[DetectedItem], dict[str, DetectedBox], Any, float] | None = None
     session_error = ""
@@ -827,13 +843,20 @@ def main() -> int:
                     )
                     gg_lazy_s += gg_dt
                     items[idx_cand] = cand
+                reserve_thin = any(
+                    i_other != idx_cand
+                    and other.target_box_key == bx.label
+                    and is_long_thin_for_box(other, bx)
+                    for i_other, other in enumerate(items)
+                )
                 try:
                     plan = ctrl.plan_pick_and_place(
                         cand,
                         bx,
                         q_start=follower.current_arm_target_q,
                         end_at_unfold=True,
-                        placed_drop_xy=placed_drops_by_box.get(bx.label, ()),
+                        placed_drops=placed_drops_by_box.get(bx.label, ()),
+                        reserve_strip_for_thin=reserve_thin,
                         placed_max_top_z_m=placed_max_z_by_box.get(bx.label, 0.0),
                     )
                     target_item = cand
@@ -860,7 +883,8 @@ def main() -> int:
                 f"{target_item.label}"
                 + (f"[{target_item.vlm_category}]" if target_item.vlm_category else "")
                 + f" ({target_item.center_base[0]:.3f},{target_item.center_base[1]:.3f}) "
-                f"-> {target_box.label} ({plan.drop_target_xy[0]:.3f},{plan.drop_target_xy[1]:.3f}) | "
+                f"-> {target_box.label} ({plan.drop_target_xy[0]:.3f},{plan.drop_target_xy[1]:.3f}) "
+                f"[{plan.drop_slot_kind}:Q={[q + 1 for q in sorted(plan.drop_quadrants)]}] | "
                 f"grasp={plan.grasp_source}(c={plan.grasp_confidence:.2f}) "
                 f"sam3={0.0 if reused_scan else pstats.sam3_wall_s:.3f}s "
                 + (
@@ -1004,7 +1028,14 @@ def main() -> int:
                 after_path_str = ""
                 items_sorted += 1
                 consecutive_misses = 0
-                placed_drops_by_box.setdefault(target_box.label, []).append(plan.drop_target_xy)
+                placed_drops_by_box.setdefault(target_box.label, []).append(
+                    PlacedBoxDrop(
+                        xy=plan.drop_target_xy,
+                        quadrants=plan.drop_quadrants,
+                        is_thin=is_slender_thin_item(target_item),
+                        footprint_xy=plan.drop_footprint_xy,
+                    )
+                )
                 placed_max_z_by_box[target_box.label] = max(
                     placed_max_z_by_box.get(target_box.label, 0.0),
                     float(target_item.top_z_m),
@@ -1065,7 +1096,14 @@ def main() -> int:
                 if removed:
                     items_sorted += 1
                     consecutive_misses = 0
-                    placed_drops_by_box.setdefault(target_box.label, []).append(plan.drop_target_xy)
+                    placed_drops_by_box.setdefault(target_box.label, []).append(
+                    PlacedBoxDrop(
+                        xy=plan.drop_target_xy,
+                        quadrants=plan.drop_quadrants,
+                        is_thin=is_slender_thin_item(target_item),
+                        footprint_xy=plan.drop_footprint_xy,
+                    )
+                )
                     placed_max_z_by_box[target_box.label] = max(
                         placed_max_z_by_box.get(target_box.label, 0.0),
                         float(target_item.top_z_m),

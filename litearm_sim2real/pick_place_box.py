@@ -92,6 +92,29 @@ FINAL_PARK_POSE_Q = OBSERVE_POSE_Q.copy()
 
 
 @dataclass(frozen=True)
+class PlacedBoxDrop:
+    """Tracks one already-placed item inside a target box for conflict-free slot allocation."""
+
+    xy: tuple[float, float]
+    quadrants: frozenset[int]
+    is_thin: bool = False
+    footprint_xy: tuple[tuple[float, float], ...] = ()
+
+
+@dataclass(frozen=True)
+class BoxDropSlot:
+    """Candidate in-box drop pose with quadrant occupancy and barrel-alignment yaw."""
+
+    xy: tuple[float, float]
+    yaw_rad: float | None = None
+    strict_yaw: bool = False
+    quadrants: frozenset[int] = frozenset()
+    footprint_xy: tuple[tuple[float, float], ...] = ()
+    is_strip: bool = False
+    slot_kind: str = "quadrant"
+
+
+@dataclass(frozen=True)
 class PickPlacePlan:
     """Collision-checked 7-DoF trajectory from start -> pick -> lift -> drop -> post_place."""
 
@@ -112,6 +135,9 @@ class PickPlacePlan:
     end_at_unfold: bool = False
     grasp_source: str = "pca"
     grasp_confidence: float = 0.0
+    drop_quadrants: frozenset[int] = frozenset()
+    drop_footprint_xy: tuple[tuple[float, float], ...] = ()
+    drop_slot_kind: str = "quadrant"
 
 
 def _smoothstep_cos(u: float) -> float:
@@ -119,85 +145,422 @@ def _smoothstep_cos(u: float) -> float:
     return 0.5 * (1.0 - float(np.cos(np.pi * u)))
 
 
-def generate_box_drop_candidates(
+def _xy_to_box_quadrant(x: float, y: float, bx: float, by: float) -> int:
+    """Maps `(x, y)` relative to box center `(bx, by)` to quadrant index `0..3`.
+
+    Quadrant layout in base XY:
+      0: (+x, -y)   1: (-x, -y)
+      2: (+x, +y)   3: (-x, +y)
+    """
+    qx = 0 if float(x) >= float(bx) else 1
+    qy = 0 if float(y) <= float(by) else 2
+    return qx + qy
+
+
+def is_slender_thin_item(item: DetectedItem) -> bool:
+    """True for elongated slender items (pens, markers, screwdrivers), excluding wide mice/brackets and tall bottles."""
+    h = float(item.height_m)
+    if h >= 0.055:
+        return False
+    w_min = max(1e-3, float(item.width_minor_m))
+    w_maj = float(item.width_major_m)
+    if w_min > 0.038:
+        return False
+    return h < 0.032 or (w_maj / w_min) >= 2.2
+
+
+def is_long_thin_for_box(item: DetectedItem, box: DetectedBox) -> bool:
+    """True when an elongated slender item exceeds one quadrant and needs a 2-quadrant strip."""
+    if not is_slender_thin_item(item):
+        return False
+    span_long = max(float(box.span_xy_m[0]), float(box.span_xy_m[1]))
+    return float(item.width_major_m) > (0.50 * span_long - 0.015)
+
+
+def _segment_footprint_xy(
+    center_xy: tuple[float, float],
+    barrel_angle_rad: float,
+    length_m: float,
+) -> tuple[tuple[float, float], ...]:
+    """Returns 3 sample points along an elongated object's centerline inside the box."""
+    cx, cy = float(center_xy[0]), float(center_xy[1])
+    half = 0.35 * max(0.0, float(length_m))
+    if half < 0.015:
+        return ((cx, cy),)
+    dx = half * float(np.cos(barrel_angle_rad))
+    dy = half * float(np.sin(barrel_angle_rad))
+    return ((cx, cy), (cx - dx, cy - dy), (cx + dx, cy + dy))
+
+
+def _normalize_placed_drops(
+    box: DetectedBox,
+    placed_xy: Sequence[tuple[float, float]] = (),
+    placed_drops: Sequence[PlacedBoxDrop] = (),
+) -> list[PlacedBoxDrop]:
+    """Normalizes rich `PlacedBoxDrop` records and legacy `(x, y)` points into one list."""
+    bx, by = float(box.center_base[0]), float(box.center_base[1])
+    records: list[PlacedBoxDrop] = []
+    for rec in placed_drops:
+        qset = rec.quadrants or frozenset({_xy_to_box_quadrant(rec.xy[0], rec.xy[1], bx, by)})
+        fp = rec.footprint_xy if rec.footprint_xy else ((float(rec.xy[0]), float(rec.xy[1])),)
+        records.append(
+            PlacedBoxDrop(
+                xy=(float(rec.xy[0]), float(rec.xy[1])),
+                quadrants=frozenset(qset),
+                is_thin=bool(rec.is_thin),
+                footprint_xy=tuple((float(px), float(py)) for px, py in fp),
+            )
+        )
+    if placed_xy and not records:
+        for px, py in placed_xy:
+            pt = (float(px), float(py))
+            records.append(
+                PlacedBoxDrop(
+                    xy=pt,
+                    quadrants=frozenset({_xy_to_box_quadrant(pt[0], pt[1], bx, by)}),
+                    is_thin=False,
+                    footprint_xy=(pt,),
+                )
+            )
+    return records
+
+
+def generate_box_drop_slots(
     box: DetectedBox,
     item: DetectedItem,
     placed_xy: Sequence[tuple[float, float]] = (),
-) -> list[tuple[float, float]]:
-    """Generates ordered in-box drop `(x, y)` slots that separate items inside the same box.
+    *,
+    placed_drops: Sequence[PlacedBoxDrop] = (),
+    reserve_strip_for_thin: bool = False,
+) -> list[BoxDropSlot]:
+    """Generates ordered in-box drop slots using a unified 2x2 quadrant + 2-quadrant strip model.
 
-    - Thin items (pens/markers): offsets across the box's shorter axis so multiple pens
-      land parallel and side-by-side without stacking.
-    - Upright items (bottles/cups/containers): 2x2 interior quadrant slots kept strictly
-      inside the box walls, prioritizing maximum separation from `placed_xy` and closer
-      arm reach as a tie-breaker.
+    - Regular / tall / short-thin items (fit inside 1 quadrant): 2x2 interior quadrant slots
+      `{0:(+x,-y), 1:(-x,-y), 2:(+x,+y), 3:(-x,+y)}`. When `reserve_strip_for_thin=True`
+      (Plan B: a long thin item is also queued for the same box), the 2nd regular item packs
+      into the same-side adjacent quadrant so an entire long-axis 2-quadrant half-strip stays
+      completely free for the queued pen(s).
+    - Long thin items (`height_m < 0.032 m` and longer than 1 quadrant, e.g. pens/markers):
+      2-quadrant straight half-strips (long-axis primary, short-axis when `span_short` fits),
+      open-diagonal fallback (`{1,2}` / `{0,3}`) if 2 regular items occupy opposite diagonals,
+      and pen-only parallel sub-lanes inside a thin-only half-strip when 2+ pens share a box.
+      Never overlaps quadrants occupied by regular/tall items while any conflict-free strip or
+      thin-only sub-lane exists.
     Always appends the box center `(bx, by)` last as a safe fallback.
     """
     bx, by = float(box.center_base[0]), float(box.center_base[1])
     sx, sy = float(box.span_xy_m[0]), float(box.span_xy_m[1])
-    is_thin = item.height_m < 0.032
+    is_thin = float(item.height_m) < 0.032
+    long_thin = is_long_thin_for_box(item, box)
 
-    raw_slots: list[tuple[float, float]] = []
-    if is_thin:
-        # Tight center-clustered offsets across the shorter axis so multiple pens land
-        # parallel near the center of the box (never close to the box walls).
-        if sx >= sy:
-            ry = max(0.0, min(0.018, 0.50 * sy - 0.040))
-            rx = max(0.0, min(0.016, 0.50 * sx - 0.060))
-            if ry >= 0.010:
-                raw_slots.extend([(bx, by - ry), (bx, by + ry)])
-            if rx >= 0.010:
-                raw_slots.extend([(bx + rx, by), (bx - rx, by)])
+    records = _normalize_placed_drops(box, placed_xy=placed_xy, placed_drops=placed_drops)
+    occ_regular: set[int] = set()
+    occ_thin: set[int] = set()
+    all_pts: list[tuple[float, float]] = []
+    for rec in records:
+        if rec.is_thin:
+            occ_thin.update(rec.quadrants)
         else:
-            rx = max(0.0, min(0.018, 0.50 * sx - 0.040))
-            ry = max(0.0, min(0.016, 0.50 * sy - 0.060))
-            if rx >= 0.010:
-                raw_slots.extend([(bx + rx, by), (bx - rx, by)])
-            if ry >= 0.010:
-                raw_slots.extend([(bx, by - ry), (bx, by + ry)])
-    else:
-        margin = max(0.050, 0.50 * float(item.width_minor_m) + 0.020)
-        rx = max(0.0, min(0.038, 0.50 * sx - margin))
-        ry_neg = max(0.0, min(0.038, 0.50 * sy - margin))
-        # Slightly tighter +y offset so boxes with an open right-hand flap stay well inside walls
-        ry_pos = max(0.0, min(0.026, 0.50 * sy - margin))
-        if rx >= 0.014 and (ry_neg >= 0.014 or ry_pos >= 0.014):
-            raw_slots.extend(
-                [
-                    (bx + rx, by - ry_neg),
-                    (bx - rx, by - ry_neg),
-                    (bx + rx, by + ry_pos),
-                    (bx - rx, by + ry_pos),
-                ]
+            occ_regular.update(rec.quadrants)
+        all_pts.extend(rec.footprint_xy)
+    occ_all = occ_regular | occ_thin
+
+    def _min_clearance(pts: Sequence[tuple[float, float]]) -> float:
+        if not all_pts:
+            return 0.0
+        return min(
+            float(np.hypot(ax - px, ay - py))
+            for ax, ay in pts
+            for px, py in all_pts
+        )
+
+    long_is_x = sx >= sy
+    long_strips = (frozenset({0, 1}), frozenset({2, 3})) if long_is_x else (frozenset({0, 2}), frozenset({1, 3}))
+
+    if long_thin:
+        length_m = float(item.width_major_m)
+        span_long = max(sx, sy)
+        span_short = min(sx, sy)
+        # Keep elongated items (pens, markers, screwdrivers) well clear of box walls:
+        # >= 5.0 cm lateral margin from outer rim and <= 2.2 cm (2.0 cm on +y) offset from
+        # center so both the tool handle and the opening 80 mm gripper jaws never clip walls.
+        lat_margin = max(0.050, 0.50 * float(item.width_minor_m) + 0.036)
+        rx_lat = max(0.0, min(0.022, 0.50 * sx - lat_margin))
+        ry_neg_lat = max(0.0, min(0.022, 0.50 * sy - lat_margin))
+        ry_pos_lat = max(0.0, min(0.020, 0.50 * sy - lat_margin))
+        # Extra-long tools (e.g. 16-18 cm screwdriver in a 19 cm box) leave < 1.6 cm per end
+        # along the straight long axis; promote open diagonal slots (~23-25 cm) ahead of straight
+        # strips so neither end hits the box rim even with slight off-center grasping.
+        extra_long = length_m > (span_long - 0.032)
+
+        # Jaw-opening yaw is perpendicular to the barrel (barrel_angle + pi/2).
+        yaw_barrel_x = 0.5 * np.pi
+        yaw_barrel_y = 0.0
+
+        # Candidate tuples: (kind_rank, BoxDropSlot)
+        # kind_rank: 0=long_strip (or diag when extra_long), 1=short_strip, 2=diagonal_strip, 3=thin_sublane
+        cands: list[tuple[int, BoxDropSlot]] = []
+
+        def _add_strip(
+            kind_rank: int,
+            xy: tuple[float, float],
+            barrel_angle: float,
+            quads: frozenset[int],
+            slot_kind: str,
+        ) -> None:
+            cands.append(
+                (
+                    kind_rank,
+                    BoxDropSlot(
+                        xy=xy,
+                        yaw_rad=float(barrel_angle + 0.5 * np.pi),
+                        strict_yaw=True,
+                        quadrants=quads,
+                        footprint_xy=_segment_footprint_xy(xy, barrel_angle, length_m),
+                        is_strip=True,
+                        slot_kind=slot_kind,
+                    ),
+                )
             )
-        elif rx >= 0.014:
-            raw_slots.extend([(bx + rx, by), (bx - rx, by)])
-        elif ry_neg >= 0.014:
-            raw_slots.extend([(bx, by - ry_neg), (bx, by + ry_pos)])
+
+        # 1) Long-axis 2-quadrant half-strips (primary for standard-length pens/tools)
+        long_rank = 1 if extra_long else 0
+        if long_is_x:
+            if ry_neg_lat >= 0.010:
+                _add_strip(long_rank, (bx, by - ry_neg_lat), 0.0, frozenset({0, 1}), "strip_long_neg_y")
+            if ry_pos_lat >= 0.010:
+                _add_strip(long_rank, (bx, by + ry_pos_lat), 0.0, frozenset({2, 3}), "strip_long_pos_y")
+        else:
+            if rx_lat >= 0.010:
+                _add_strip(long_rank, (bx + rx_lat, by), 0.5 * np.pi, frozenset({0, 2}), "strip_long_pos_x")
+                _add_strip(long_rank, (bx - rx_lat, by), 0.5 * np.pi, frozenset({1, 3}), "strip_long_neg_x")
+
+        # 2) Short-axis 2-quadrant half-strips (only with >= 1.9 cm clearance on EACH end)
+        if span_short >= length_m + 0.038:
+            short_rank = 2 if extra_long else 1
+            if long_is_x:
+                if rx_lat >= 0.010:
+                    _add_strip(short_rank, (bx + rx_lat, by), 0.5 * np.pi, frozenset({0, 2}), "strip_short_pos_x")
+                    _add_strip(short_rank, (bx - rx_lat, by), 0.5 * np.pi, frozenset({1, 3}), "strip_short_neg_x")
+            else:
+                if ry_neg_lat >= 0.010:
+                    _add_strip(short_rank, (bx, by - ry_neg_lat), 0.0, frozenset({0, 1}), "strip_short_neg_y")
+                if ry_pos_lat >= 0.010:
+                    _add_strip(short_rank, (bx, by + ry_pos_lat), 0.0, frozenset({2, 3}), "strip_short_pos_y")
+
+        # 3) Diagonal 2-quadrant strips (primary when extra_long; fallback when opposite diagonals are occupied)
+        diag_rank = 0 if extra_long else 2
+        diag_ang_q2q3 = float(np.arctan2(sy, sx))
+        diag_ang_q1q4 = float(np.arctan2(-sy, sx))
+        _add_strip(diag_rank, (bx, by), diag_ang_q2q3, frozenset({1, 2}), "strip_diag_q2q3")
+        _add_strip(diag_rank, (bx, by), diag_ang_q1q4, frozenset({0, 3}), "strip_diag_q1q4")
+
+        # 4) Pen-only parallel sub-lanes inside a long-axis half-strip that has thin item(s) ONLY
+        #    (zero regular/tall items); keep >= 4.5 cm from outer rim so even a 2nd pen never hugs the wall.
+        if long_is_x:
+            max_y_lane = max(0.010, 0.50 * sy - 0.045)
+            if frozenset({0, 1}).isdisjoint(occ_regular) and not frozenset({0, 1}).isdisjoint(occ_thin):
+                inner_y = by - max(0.008, ry_neg_lat - 0.014)
+                outer_y = by - min(max_y_lane, ry_neg_lat + 0.012)
+                for sy_lane in (inner_y, outer_y):
+                    _add_strip(3, (bx, float(sy_lane)), 0.0, frozenset({0, 1}), "strip_thin_sublane_neg_y")
+            if frozenset({2, 3}).isdisjoint(occ_regular) and not frozenset({2, 3}).isdisjoint(occ_thin):
+                inner_y = by + max(0.008, ry_pos_lat - 0.014)
+                outer_y = by + min(max_y_lane, ry_pos_lat + 0.012)
+                for sy_lane in (inner_y, outer_y):
+                    _add_strip(3, (bx, float(sy_lane)), 0.0, frozenset({2, 3}), "strip_thin_sublane_pos_y")
+        else:
+            max_x_lane = max(0.010, 0.50 * sx - 0.045)
+            if frozenset({0, 2}).isdisjoint(occ_regular) and not frozenset({0, 2}).isdisjoint(occ_thin):
+                inner_x = bx + max(0.008, rx_lat - 0.014)
+                outer_x = bx + min(max_x_lane, rx_lat + 0.012)
+                for sx_lane in (inner_x, outer_x):
+                    _add_strip(3, (float(sx_lane), by), 0.5 * np.pi, frozenset({0, 2}), "strip_thin_sublane_pos_x")
+            if frozenset({1, 3}).isdisjoint(occ_regular) and not frozenset({1, 3}).isdisjoint(occ_thin):
+                inner_x = bx - max(0.008, rx_lat - 0.014)
+                outer_x = bx - min(max_x_lane, rx_lat + 0.012)
+                for sx_lane in (inner_x, outer_x):
+                    _add_strip(3, (float(sx_lane), by), 0.5 * np.pi, frozenset({1, 3}), "strip_thin_sublane_neg_x")
+
+        def _strip_sort_key(entry: tuple[int, BoxDropSlot]) -> tuple[int, int, float, float]:
+            kind_rank, slot = entry
+            free_all = slot.quadrants.isdisjoint(occ_all)
+            free_regular = slot.quadrants.isdisjoint(occ_regular)
+            is_diag = slot.slot_kind.startswith("strip_diag_")
+            if free_all and ((extra_long and is_diag) or (not extra_long and not is_diag and kind_rank in (0, 1))):
+                tier = 0  # primary conflict-free channel (diagonal for extra-long; straight strip otherwise)
+            elif free_all and kind_rank in (0, 1, 2):
+                tier = 1  # secondary conflict-free channel (open diagonal, or straight strip if diag blocked)
+            elif free_regular and kind_rank == 3:
+                tier = 2  # pen-only parallel sub-lane (strictly clear of regular items)
+            elif free_regular:
+                tier = 3  # shares strip only with thin items
+            else:
+                tier = 4  # box saturated; maximize segment clearance
+            reach = float(np.hypot(slot.xy[0], slot.xy[1]))
+            if all_pts:
+                clr = _min_clearance(slot.footprint_xy)
+                return (tier, kind_rank, -round(clr, 4), 0.15 * reach)
+            return (tier, kind_rank, reach, 0.0)
+
+        cands.sort(key=_strip_sort_key)
+
+        slots: list[BoxDropSlot] = []
+        for _, slot in cands:
+            dup = any(
+                float(np.hypot(slot.xy[0] - q.xy[0], slot.xy[1] - q.xy[1])) <= 0.010
+                and slot.quadrants == q.quadrants
+                for q in slots
+            )
+            if not dup:
+                slots.append(slot)
+
+        # Always keep box center aligned with long axis as a safe fallback
+        center_barrel = 0.0 if long_is_x else 0.5 * np.pi
+        center_yaw = yaw_barrel_x if long_is_x else yaw_barrel_y
+        if all(
+            float(np.hypot(bx - q.xy[0], by - q.xy[1])) > 0.010 or q.slot_kind.startswith("strip_diag")
+            for q in slots
+        ):
+            slots.append(
+                BoxDropSlot(
+                    xy=(bx, by),
+                    yaw_rad=center_yaw,
+                    strict_yaw=False,
+                    quadrants=frozenset({0, 1, 2, 3}),
+                    footprint_xy=_segment_footprint_xy((bx, by), center_barrel, length_m),
+                    is_strip=True,
+                    slot_kind="center_fallback",
+                )
+            )
+        return slots
+
+    # Regular / tall / short-thin items -> 1-quadrant slots
+    is_slender = is_slender_thin_item(item)
+    margin = (
+        max(0.042, 0.50 * float(item.width_major_m) + 0.014)
+        if is_slender
+        else max(0.050, 0.50 * float(item.width_minor_m) + 0.020)
+    )
+    rx = max(0.0, min(0.038, 0.50 * sx - margin))
+    ry_neg = max(0.0, min(0.038, 0.50 * sy - margin))
+    # Slightly tighter +y offset so boxes with an open right-hand flap stay well inside walls
+    ry_pos = max(0.0, min(0.026, 0.50 * sy - margin))
+    short_thin_yaw = (0.5 * np.pi if long_is_x else 0.0) if is_slender else None
+
+    raw_slots: list[BoxDropSlot] = []
+    if rx >= 0.014 and (ry_neg >= 0.014 or ry_pos >= 0.014):
+        for xy, q_idx in [
+            ((bx + rx, by - ry_neg), 0),
+            ((bx - rx, by - ry_neg), 1),
+            ((bx + rx, by + ry_pos), 2),
+            ((bx - rx, by + ry_pos), 3),
+        ]:
+            raw_slots.append(
+                BoxDropSlot(
+                    xy=xy,
+                    yaw_rad=short_thin_yaw,
+                    strict_yaw=False,
+                    quadrants=frozenset({q_idx}),
+                    footprint_xy=(xy,),
+                    is_strip=False,
+                    slot_kind=f"quadrant_q{q_idx + 1}",
+                )
+            )
+    elif rx >= 0.014:
+        for xy, qset, nm in [
+            ((bx + rx, by), frozenset({0, 2}), "half_pos_x"),
+            ((bx - rx, by), frozenset({1, 3}), "half_neg_x"),
+        ]:
+            raw_slots.append(
+                BoxDropSlot(
+                    xy=xy,
+                    yaw_rad=short_thin_yaw,
+                    strict_yaw=False,
+                    quadrants=qset,
+                    footprint_xy=(xy,),
+                    is_strip=False,
+                    slot_kind=nm,
+                )
+            )
+    elif ry_neg >= 0.014 or ry_pos >= 0.014:
+        for xy, qset, nm in [
+            ((bx, by - ry_neg), frozenset({0, 1}), "half_neg_y"),
+            ((bx, by + ry_pos), frozenset({2, 3}), "half_pos_y"),
+        ]:
+            raw_slots.append(
+                BoxDropSlot(
+                    xy=xy,
+                    yaw_rad=short_thin_yaw,
+                    strict_yaw=False,
+                    quadrants=qset,
+                    footprint_xy=(xy,),
+                    is_strip=False,
+                    slot_kind=nm,
+                )
+            )
 
     # Deduplicate near-identical slots
-    slots: list[tuple[float, float]] = []
-    for pt in raw_slots:
-        if all(float(np.hypot(pt[0] - q[0], pt[1] - q[1])) > 0.012 for q in slots):
-            slots.append(pt)
+    slots = []
+    for sl in raw_slots:
+        if all(float(np.hypot(sl.xy[0] - q.xy[0], sl.xy[1] - q.xy[1])) > 0.012 for q in slots):
+            slots.append(sl)
 
-    if placed_xy:
-        placed = [(float(px), float(py)) for px, py in placed_xy]
-        # Maximize minimum distance to already-placed items, breaking ties by closer arm reach
-        slots.sort(
-            key=lambda p: (
-                -min(float(np.hypot(p[0] - px, p[1] - py)) for px, py in placed),
-                0.15 * float(np.hypot(p[0], p[1])),
-            )
-        )
+    if records:
+        def _quad_sort_key(sl: BoxDropSlot) -> tuple[int, int, float, float]:
+            conflict_tier = 0 if sl.quadrants.isdisjoint(occ_all) else 1
+            # Plan B: when a long thin item is also queued for this box and >=1 item is
+            # already placed, prefer packing into the same-side adjacent quadrant so at
+            # least one full long-axis 2-quadrant half-strip stays completely free.
+            reserve_pen = 0
+            if reserve_strip_for_thin and conflict_tier == 0 and occ_all:
+                new_occ = occ_all | sl.quadrants
+                leaves_long_strip_free = any(st.isdisjoint(new_occ) for st in long_strips)
+                reserve_pen = 0 if leaves_long_strip_free else 1
+            clr = _min_clearance(sl.footprint_xy)
+            reach = float(np.hypot(sl.xy[0], sl.xy[1]))
+            return (conflict_tier, reserve_pen, -round(clr, 4), 0.15 * reach)
+
+        slots.sort(key=_quad_sort_key)
     else:
         # First item into an empty box: pick the easiest-to-reach interior slot so the rest stays open
-        slots.sort(key=lambda p: float(np.hypot(p[0], p[1])))
+        slots.sort(key=lambda sl: float(np.hypot(sl.xy[0], sl.xy[1])))
 
     # Always keep center as a fallback candidate
-    if all(float(np.hypot(bx - q[0], by - q[1])) > 0.010 for q in slots):
-        slots.append((bx, by))
+    if all(float(np.hypot(bx - q.xy[0], by - q.xy[1])) > 0.010 for q in slots):
+        slots.append(
+            BoxDropSlot(
+                xy=(bx, by),
+                yaw_rad=short_thin_yaw,
+                strict_yaw=False,
+                quadrants=frozenset({0, 1, 2, 3}),
+                footprint_xy=((bx, by),),
+                is_strip=False,
+                slot_kind="center_fallback",
+            )
+        )
     return slots
+
+
+def generate_box_drop_candidates(
+    box: DetectedBox,
+    item: DetectedItem,
+    placed_xy: Sequence[tuple[float, float]] = (),
+    *,
+    placed_drops: Sequence[PlacedBoxDrop] = (),
+    reserve_strip_for_thin: bool = False,
+) -> list[tuple[float, float]]:
+    """Backward-compatible wrapper returning ordered in-box drop `(x, y)` coordinates."""
+    return [
+        slot.xy
+        for slot in generate_box_drop_slots(
+            box,
+            item,
+            placed_xy=placed_xy,
+            placed_drops=placed_drops,
+            reserve_strip_for_thin=reserve_strip_for_thin,
+        )
+    ]
 
 
 def _make_tilted_down_rot(
@@ -1038,45 +1401,67 @@ def detect_items_and_boxes_rgbd_with_stats(
             raise RuntimeError(f"SAM 3 segmentation failed (--require-sam3): {exc}") from exc
         backend = "local_rgbd_fallback"
 
-    # 1. Localize every requested named drop box (supports both ~5.5cm white tray/box and ~11cm cardboard box)
+    # 1. Localize every requested named drop box (supports ~5.5cm trays up to ~45cm storage boxes).
+    #    Rank all box candidates globally by score and enforce cross-box uniqueness so one physical
+    #    box can never be assigned to two different box keys (e.g. white_box hijacking brown_box).
     boxes: dict[str, DetectedBox] = {}
+    assigned_box_masks: list[np.ndarray] = []
+    ranked_box_cands: list[tuple[float, str, np.ndarray]] = []
     for bkey, cand_list in sam3_box_masks.items():
-        for bmask, bscore in sorted(cand_list, key=lambda x: -x[1]):
-            bm_full = bmask & in_roi
-            n_full = int(np.count_nonzero(bm_full))
-            if n_full < 2000:
-                continue
-            f_pts = pts[bm_full]
-            fx_span = float(np.percentile(f_pts[:, 0], 95) - np.percentile(f_pts[:, 0], 5))
-            fy_span = float(np.percentile(f_pts[:, 1], 95) - np.percentile(f_pts[:, 1], 5))
-            # Reject huge flat cardboard mats (> 0.34 m) or tiny noise (< 0.09 m)
-            if min(fx_span, fy_span) < 0.09 or max(fx_span, fy_span) > 0.34:
-                continue
-            bm = bm_full & (height_map >= 0.032) & (height_map <= 0.25)
-            n_elev = int(np.count_nonzero(bm))
-            # Real 3D raised box has substantial wall pixels (unlike a flat mat overlapping a cup)
-            if n_elev < 1500 or (n_elev / max(1, n_full)) < 0.15:
-                continue
-            b_pts = pts[bm]
-            sx = float(np.percentile(b_pts[:, 0], 95) - np.percentile(b_pts[:, 0], 5))
-            sy = float(np.percentile(b_pts[:, 1], 95) - np.percentile(b_pts[:, 1], 5))
-            if min(sx, sy) < 0.09 or max(sx, sy) > 0.34:
-                continue
-            rim_z = float(np.percentile(b_pts[:, 2], 92))
-            if (rim_z - z_table) < 0.040:
-                continue
-            x_mid = 0.5 * (float(np.percentile(f_pts[:, 0], 5)) + float(np.percentile(f_pts[:, 0], 95)))
-            y_mid = 0.5 * (float(np.percentile(f_pts[:, 1], 5)) + float(np.percentile(f_pts[:, 1], 95)))
-            uv_c = cal.base_to_pixel(np.array([x_mid, y_mid, z_table]))
-            boxes[bkey] = DetectedBox(
-                center_base=np.array([x_mid, y_mid, z_table], dtype=np.float64),
-                rim_z_m=rim_z,
-                span_xy_m=(fx_span, fy_span),
-                centroid_uv=(float(uv_c[0]), float(uv_c[1])),
-                score=bscore,
-                label=bkey,
-            )
-            break
+        for bmask, bscore in cand_list:
+            ranked_box_cands.append((float(bscore), str(bkey), bmask))
+    ranked_box_cands.sort(key=lambda x: -x[0])
+
+    for bscore, bkey, bmask in ranked_box_cands:
+        if bkey in boxes:
+            continue
+        bm_full = bmask & in_roi
+        n_full = int(np.count_nonzero(bm_full))
+        if n_full < 2000:
+            continue
+        # Reject if this physical box was already claimed by another higher-confidence box key
+        dup_box = False
+        for prev_mask in assigned_box_masks:
+            inter = int(np.count_nonzero(bm_full & prev_mask))
+            union = int(np.count_nonzero(bm_full | prev_mask))
+            if union > 0 and (inter / union) > 0.40:
+                dup_box = True
+                break
+        if dup_box:
+            continue
+        f_pts = pts[bm_full]
+        fx_span = float(np.percentile(f_pts[:, 0], 95) - np.percentile(f_pts[:, 0], 5))
+        fy_span = float(np.percentile(f_pts[:, 1], 95) - np.percentile(f_pts[:, 1], 5))
+        # Reject huge flat tabletops/mats (> 0.46 m) or tiny noise (< 0.09 m)
+        if min(fx_span, fy_span) < 0.09 or max(fx_span, fy_span) > 0.46:
+            continue
+        bm = bm_full & (height_map >= 0.032) & (height_map <= 0.25)
+        n_elev = int(np.count_nonzero(bm))
+        # Real 3D raised box has substantial wall pixels (unlike a flat mat overlapping a cup)
+        if n_elev < 1500 or (n_elev / max(1, n_full)) < 0.15:
+            continue
+        b_pts = pts[bm]
+        sx = float(np.percentile(b_pts[:, 0], 95) - np.percentile(b_pts[:, 0], 5))
+        sy = float(np.percentile(b_pts[:, 1], 95) - np.percentile(b_pts[:, 1], 5))
+        if min(sx, sy) < 0.09 or max(sx, sy) > 0.46:
+            continue
+        rim_z = float(np.percentile(b_pts[:, 2], 92))
+        if (rim_z - z_table) < 0.040:
+            continue
+        x_mid = 0.5 * (float(np.percentile(f_pts[:, 0], 5)) + float(np.percentile(f_pts[:, 0], 95)))
+        y_mid = 0.5 * (float(np.percentile(f_pts[:, 1], 5)) + float(np.percentile(f_pts[:, 1], 95)))
+        if any(float(np.hypot(x_mid - b.center_base[0], y_mid - b.center_base[1])) < 0.08 for b in boxes.values()):
+            continue
+        uv_c = cal.base_to_pixel(np.array([x_mid, y_mid, z_table]))
+        boxes[bkey] = DetectedBox(
+            center_base=np.array([x_mid, y_mid, z_table], dtype=np.float64),
+            rim_z_m=rim_z,
+            span_xy_m=(fx_span, fy_span),
+            centroid_uv=(float(uv_c[0]), float(uv_c[1])),
+            score=bscore,
+            label=bkey,
+        )
+        assigned_box_masks.append(bm_full)
 
     # 2. Measure every SAM 3 item mask (including slim/transparent pens via ray-plane PCA!)
     graspgen_wall_s = 0.0
@@ -1548,6 +1933,8 @@ class PickPlaceBoxController:
         skip_unfold_if_safe: bool = True,
         end_at_unfold: bool = False,
         placed_drop_xy: Sequence[tuple[float, float]] = (),
+        placed_drops: Sequence[PlacedBoxDrop] = (),
+        reserve_strip_for_thin: bool = False,
         placed_max_top_z_m: float = 0.0,
     ) -> PickPlacePlan:
         """Plans collision-checked joint waypoints from `q_start` -> pick -> drop -> `q_return`.
@@ -1582,6 +1969,7 @@ class PickPlaceBoxController:
         sag_z = float(self.gravity_sag_z_m)
         z_tbl_cmd = z_tbl + sag_z
         is_thin = item.height_m < 0.032
+        is_elongated = is_slender_thin_item(item)
         is_tall = item.height_m >= 0.125
         if is_thin:
             # All flat pens/markers (< 3.2 cm): unified ~2.0 mm physical tip clearance above surface
@@ -1613,8 +2001,9 @@ class PickPlaceBoxController:
         z_above_box = (
             max(effective_box_clear_z + max(0.095, hang_below_pad + 0.045), z_tbl + 0.190) + sag_z
         )
+        drop_rim_pad = 0.035 if is_elongated else (0.030 if is_thin else 0.015)
         z_drop = (
-            max(float(box.rim_z_m) + (0.030 if is_thin else 0.015), z_tbl + hang_below_pad + 0.025)
+            max(float(box.rim_z_m) + drop_rim_pad, z_tbl + hang_below_pad + 0.025)
             + sag_z
         )
 
@@ -1653,6 +2042,12 @@ class PickPlaceBoxController:
         if gg_sol is not None:
             q_pre, q_pick, q_lift, yaw_locked, plan_grasp_conf, actual_hang = gg_sol
             plan_grasp_source = "graspgen"
+            # GraspGen targets local 6-DoF pinch features (thin bracket walls, hollow ribs,
+            # bottle caps/necks) that are often much narrower than whole-object width_minor_m.
+            # Command full close (0.0) and rely on LiteGrip's 3.5 mm compliant MIT lead cap
+            # to stop cleanly on whatever local thickness the jaws contact (while empty misses
+            # still close below 2.0 mm and trigger the lift empty-grasp abort).
+            grip_norm_closed = 0.0
             # Recompute drop clearances for the actual GraspGen grasp height
             if actual_hang > hang_below_pad:
                 hang_below_pad = actual_hang
@@ -1660,7 +2055,7 @@ class PickPlaceBoxController:
                     max(effective_box_clear_z + max(0.095, hang_below_pad + 0.045), z_tbl + 0.190) + sag_z
                 )
                 z_drop = (
-                    max(float(box.rim_z_m) + (0.030 if is_thin else 0.015), z_tbl + hang_below_pad + 0.025)
+                    max(float(box.rim_z_m) + drop_rim_pad, z_tbl + hang_below_pad + 0.025)
                     + sag_z
                 )
         else:
@@ -1691,48 +2086,75 @@ class PickPlaceBoxController:
             plan_grasp_source = "pca_fallback" if item.graspgen_candidates else "pca"
             plan_grasp_conf = 0.0
 
-        # Try partitioned in-box slots first (separating items placed into the same box),
+        # Try partitioned in-box slots first (unified 1-quadrant + 2-quadrant strip model),
         # then fall back to inward-pulled box center if near LiteArm reach limit.
-        drop_candidates: list[tuple[float, float]] = generate_box_drop_candidates(
-            box, item, placed_drop_xy
+        drop_slots: list[BoxDropSlot] = generate_box_drop_slots(
+            box,
+            item,
+            placed_xy=placed_drop_xy,
+            placed_drops=placed_drops,
+            reserve_strip_for_thin=reserve_strip_for_thin,
+        )
+        default_thin_yaw = (
+            (0.5 * np.pi if box.span_xy_m[0] >= box.span_xy_m[1] else 0.0)
+            if is_thin
+            else None
         )
         for pull_frac in (0.08, 0.14, 0.20):
             tx = bx * (1.0 - pull_frac)
             ty = by * (1.0 - pull_frac)
             if abs(tx - bx) <= 0.38 * box.span_xy_m[0] and abs(ty - by) <= 0.38 * box.span_xy_m[1]:
-                drop_candidates.append((float(tx), float(ty)))
-
-        # For thin pens, prefer aligning the pen barrel parallel to the box's longer axis
-        drop_pref_yaw = (
-            (0.5 * np.pi if box.span_xy_m[0] >= box.span_xy_m[1] else 0.0)
-            if is_thin
-            else yaw_locked
-        )
+                drop_slots.append(
+                    BoxDropSlot(
+                        xy=(float(tx), float(ty)),
+                        yaw_rad=default_thin_yaw,
+                        strict_yaw=False,
+                        quadrants=frozenset({_xy_to_box_quadrant(tx, ty, bx, by)}),
+                        footprint_xy=((float(tx), float(ty)),),
+                        is_strip=False,
+                        slot_kind="inward_fallback",
+                    )
+                )
 
         q_above_box = None
         q_drop = None
-        drop_xy = (bx, by)
-        for tx, ty in drop_candidates:
-            try:
-                q_ab = self._solve_topdown_reach(
-                    np.array([tx, ty, z_above_box]),
-                    preferred_yaw_rad=drop_pref_yaw,
-                    q_seed=q_lift,
-                    tilt_candidates_deg=(15.0, 25.0, 35.0),
-                    symmetric_yaw=True,
-                )
-                q_dr = self._solve_topdown_reach(
-                    np.array([tx, ty, z_drop]),
-                    preferred_yaw_rad=drop_pref_yaw,
-                    q_seed=q_ab,
-                    tilt_candidates_deg=(15.0, 25.0, 35.0),
-                    symmetric_yaw=True,
-                )
-                q_above_box, q_drop = q_ab, q_dr
-                drop_xy = (float(tx), float(ty))
+        chosen_slot = BoxDropSlot(
+            xy=(bx, by),
+            yaw_rad=default_thin_yaw,
+            quadrants=frozenset({0, 1, 2, 3}),
+            footprint_xy=((bx, by),),
+            slot_kind="center_fallback",
+        )
+        for slot in drop_slots:
+            tx, ty = slot.xy
+            pref_yaw = yaw_locked if slot.yaw_rad is None else float(slot.yaw_rad)
+            # For long thin strips/diagonals, try strict barrel alignment (symmetric_yaw=False)
+            # first so IK never twists the pen 90 deg into the box walls or adjacent quadrants.
+            sym_modes = (False, True) if slot.strict_yaw else (True,)
+            for sym_yaw in sym_modes:
+                try:
+                    q_ab = self._solve_topdown_reach(
+                        np.array([tx, ty, z_above_box]),
+                        preferred_yaw_rad=pref_yaw,
+                        q_seed=q_lift,
+                        tilt_candidates_deg=(15.0, 25.0, 35.0),
+                        symmetric_yaw=sym_yaw,
+                    )
+                    q_dr = self._solve_topdown_reach(
+                        np.array([tx, ty, z_drop]),
+                        preferred_yaw_rad=pref_yaw,
+                        q_seed=q_ab,
+                        tilt_candidates_deg=(15.0, 25.0, 35.0),
+                        symmetric_yaw=sym_yaw,
+                    )
+                    q_above_box, q_drop = q_ab, q_dr
+                    chosen_slot = slot
+                    break
+                except RuntimeError:
+                    continue
+            if q_above_box is not None and q_drop is not None:
                 break
-            except RuntimeError:
-                continue
+        drop_xy = (float(chosen_slot.xy[0]), float(chosen_slot.xy[1]))
 
         if q_above_box is None or q_drop is None:
             raise RuntimeError(
@@ -1817,6 +2239,9 @@ class PickPlaceBoxController:
             end_at_unfold=end_at_unfold,
             grasp_source=plan_grasp_source,
             grasp_confidence=plan_grasp_conf,
+            drop_quadrants=chosen_slot.quadrants,
+            drop_footprint_xy=chosen_slot.footprint_xy,
+            drop_slot_kind=chosen_slot.slot_kind,
         )
 
     def execute_plan(

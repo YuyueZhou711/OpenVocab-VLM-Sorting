@@ -499,6 +499,193 @@ def test_partitioned_box_drop_slots_separate_items() -> None:
         placed_max_top_z_m=pen.top_z_m,
     )
     dist_white = float(np.hypot(p_w2.drop_target_xy[0] - p_w1.drop_target_xy[0], p_w2.drop_target_xy[1] - p_w1.drop_target_xy[1]))
-    assert 0.025 <= dist_white <= 0.045, f"white_box pen drops should stay close to center: {p_w1.drop_target_xy} vs {p_w2.drop_target_xy}"
+    assert dist_white >= 0.038, f"white_box pen drops should separate across opposite 2-quadrant strips: {p_w1.drop_target_xy} vs {p_w2.drop_target_xy}"
+    assert p_w1.drop_quadrants.isdisjoint(p_w2.drop_quadrants)
+    # Neither pen may hug the box walls (>= 5.0 cm clearance from outer rim)
+    for drop_xy in (p_w1.drop_target_xy, p_w2.drop_target_xy):
+        assert abs(drop_xy[1] - float(white_box.center_base[1])) <= 0.50 * white_box.span_xy_m[1] - 0.049
+
+
+def test_plan_b_thin_and_regular_quadrant_strip_separation():
+    """Plan B: long thin items occupy 2-quadrant strips without overlapping regular/tall items."""
+    from litearm_sim2real.pick_place_box import (
+        DetectedBox,
+        DetectedItem,
+        PlacedBoxDrop,
+        generate_box_drop_slots,
+        is_long_thin_for_box,
+    )
+
+    white_box = DetectedBox(
+        center_base=np.array([-0.209, 0.497, -0.0062], dtype=np.float64),
+        rim_z_m=0.074,
+        span_xy_m=(0.196, 0.154),
+        centroid_uv=(780.0, 520.0),
+        score=0.95,
+        label="white_box",
+    )
+    mouse = DetectedItem(
+        center_base=np.array([-0.20, 0.30, -0.0062], dtype=np.float64),
+        table_z_m=-0.0062,
+        top_z_m=0.032,
+        height_m=0.038,
+        width_minor_m=0.058,
+        width_major_m=0.095,
+        grasp_yaw_rad=0.0,
+        centroid_uv=(500.0, 400.0),
+        area_px=3000,
+        label="mouse",
+        score=0.95,
+        target_box_key="white_box",
+    )
+    bracket = DetectedItem(
+        center_base=np.array([-0.22, 0.31, -0.0062], dtype=np.float64),
+        table_z_m=-0.0062,
+        top_z_m=0.053,
+        height_m=0.059,
+        width_minor_m=0.064,
+        width_major_m=0.110,
+        grasp_yaw_rad=0.4,
+        centroid_uv=(510.0, 410.0),
+        area_px=3500,
+        label="bracket",
+        score=0.92,
+        target_box_key="white_box",
+    )
+    pen = DetectedItem(
+        center_base=np.array([-0.18, 0.25, -0.0062], dtype=np.float64),
+        table_z_m=-0.0062,
+        top_z_m=0.012,
+        height_m=0.018,
+        width_minor_m=0.014,
+        width_major_m=0.140,
+        grasp_yaw_rad=0.8,
+        centroid_uv=(540.0, 380.0),
+        area_px=1400,
+        label="pen",
+        score=0.90,
+        target_box_key="white_box",
+    )
+    eraser = DetectedItem(
+        center_base=np.array([-0.16, 0.24, -0.0062], dtype=np.float64),
+        table_z_m=-0.0062,
+        top_z_m=0.010,
+        height_m=0.016,
+        width_minor_m=0.020,
+        width_major_m=0.055,
+        grasp_yaw_rad=0.2,
+        centroid_uv=(520.0, 360.0),
+        area_px=800,
+        label="eraser",
+        score=0.90,
+        target_box_key="white_box",
+    )
+    assert is_long_thin_for_box(pen, white_box) is True
+    assert is_long_thin_for_box(eraser, white_box) is False
+    # Wide flat mouse (h=3.1cm < 3.2cm, w=5.3x9.7cm) must still use 1-quadrant slot, not slender strip
+    flat_mouse = DetectedItem(
+        center_base=mouse.center_base,
+        table_z_m=mouse.table_z_m,
+        top_z_m=0.025,
+        height_m=0.031,
+        width_minor_m=0.053,
+        width_major_m=0.097,
+        grasp_yaw_rad=0.0,
+        centroid_uv=mouse.centroid_uv,
+        area_px=3000,
+        label="mouse",
+        score=0.95,
+        target_box_key="white_box",
+    )
+    assert is_long_thin_for_box(flat_mouse, white_box) is False
+    assert len(generate_box_drop_slots(white_box, flat_mouse)[0].quadrants) == 1
+
+    # Scenario 1 (Plan B): mouse + bracket (with pen queued -> reserve_strip_for_thin=True) -> pen #1 -> pen #2
+    s_mouse = generate_box_drop_slots(white_box, mouse, reserve_strip_for_thin=True)[0]
+    rec_mouse = PlacedBoxDrop(xy=s_mouse.xy, quadrants=s_mouse.quadrants, is_thin=False, footprint_xy=s_mouse.footprint_xy)
+
+    s_bracket = generate_box_drop_slots(
+        white_box, bracket, placed_drops=[rec_mouse], reserve_strip_for_thin=True
+    )[0]
+    rec_bracket = PlacedBoxDrop(xy=s_bracket.xy, quadrants=s_bracket.quadrants, is_thin=False, footprint_xy=s_bracket.footprint_xy)
+    # Mouse + bracket must pack into the SAME long-axis half-strip (either {0,1} or {2,3}), leaving the other half completely free
+    reg_quads = s_mouse.quadrants | s_bracket.quadrants
+    assert reg_quads in (frozenset({0, 1}), frozenset({2, 3})), f"Expected same-side packing, got {reg_quads}"
+
+    s_pen1 = generate_box_drop_slots(white_box, pen, placed_drops=[rec_mouse, rec_bracket])[0]
+    assert s_pen1.quadrants.isdisjoint(reg_quads), f"Pen #1 overlapped regular quadrants: {s_pen1.quadrants} vs {reg_quads}"
+    assert s_pen1.strict_yaw is True
+    assert s_pen1.slot_kind.startswith("strip_long_")
+    rec_pen1 = PlacedBoxDrop(xy=s_pen1.xy, quadrants=s_pen1.quadrants, is_thin=True, footprint_xy=s_pen1.footprint_xy)
+
+    # Pen #2 shares ONLY the pen half-strip via a parallel sub-lane (never touches regular items or walls)
+    s_pen2 = generate_box_drop_slots(white_box, pen, placed_drops=[rec_mouse, rec_bracket, rec_pen1])[0]
+    assert s_pen2.quadrants.isdisjoint(reg_quads), f"Pen #2 invaded regular quadrants: {s_pen2.quadrants} vs {reg_quads}"
+    assert s_pen2.slot_kind.startswith("strip_thin_sublane_")
+    assert abs(s_pen2.xy[1] - s_pen1.xy[1]) >= 0.010
+    assert abs(s_pen2.xy[1] - float(white_box.center_base[1])) <= 0.50 * white_box.span_xy_m[1] - 0.044
+
+    # Scenario 5 (Screwdriver: thicker handle h=3.4cm >= 3.2cm, length=16.5cm):
+    # - Recognized as elongated long item despite h >= 3.2cm
+    # - In 19.6x15.4cm white_box (extra_long > 19.6-3.2), selects center diagonal strip so ends never clip rim
+    # - In 17.2x19.8cm brown_box, selects straight long-axis strip kept >= 6.4 cm away from side walls
+    screwdriver = DetectedItem(
+        center_base=np.array([-0.20, 0.24, -0.0062], dtype=np.float64),
+        table_z_m=-0.0062,
+        top_z_m=0.028,
+        height_m=0.034,
+        width_minor_m=0.028,
+        width_major_m=0.165,
+        grasp_yaw_rad=0.3,
+        centroid_uv=(520.0, 370.0),
+        area_px=2100,
+        label="screwdriver",
+        score=0.92,
+        target_box_key="white_box",
+    )
+    brown_box = DetectedBox(
+        center_base=np.array([-0.385, 0.426, -0.0062], dtype=np.float64),
+        rim_z_m=0.121,
+        span_xy_m=(0.172, 0.198),
+        centroid_uv=(750.0, 320.0),
+        score=0.95,
+        label="brown_box",
+    )
+    assert is_long_thin_for_box(screwdriver, white_box) is True
+    s_sd_white = generate_box_drop_slots(white_box, screwdriver)[0]
+    assert s_sd_white.slot_kind.startswith("strip_diag_")
+    assert np.allclose(s_sd_white.xy, white_box.center_base[:2], atol=1e-4)
+    s_sd_brown = generate_box_drop_slots(brown_box, screwdriver)[0]
+    assert s_sd_brown.slot_kind.startswith("strip_long_")
+    assert abs(s_sd_brown.xy[0] - float(brown_box.center_base[0])) <= 0.0221
+    assert abs(s_sd_brown.xy[0] - float(brown_box.center_base[0])) <= 0.50 * brown_box.span_xy_m[0] - 0.050
+
+    # Scenario 2 (Bidirectional): pen placed FIRST -> mouse must avoid BOTH quadrants of the pen's strip
+    s_first_pen = generate_box_drop_slots(white_box, pen)[0]
+    assert len(s_first_pen.quadrants) == 2
+    rec_first_pen = PlacedBoxDrop(xy=s_first_pen.xy, quadrants=s_first_pen.quadrants, is_thin=True, footprint_xy=s_first_pen.footprint_xy)
+    s_after_mouse = generate_box_drop_slots(white_box, mouse, placed_drops=[rec_first_pen])[0]
+    assert s_after_mouse.quadrants.isdisjoint(s_first_pen.quadrants)
+
+    # Scenario 3 (Diagonal fallback): when 2 regular items occupy opposite diagonals (Plan A / no pen queued),
+    # an unexpected pen selects the open diagonal channel with strict diagonal yaw.
+    s_m_diag = generate_box_drop_slots(white_box, mouse, reserve_strip_for_thin=False)[0]
+    rec_m_diag = PlacedBoxDrop(xy=s_m_diag.xy, quadrants=s_m_diag.quadrants, is_thin=False, footprint_xy=s_m_diag.footprint_xy)
+    s_b_diag = generate_box_drop_slots(
+        white_box, bracket, placed_drops=[rec_m_diag], reserve_strip_for_thin=False
+    )[0]
+    rec_b_diag = PlacedBoxDrop(xy=s_b_diag.xy, quadrants=s_b_diag.quadrants, is_thin=False, footprint_xy=s_b_diag.footprint_xy)
+    diag_reg = s_m_diag.quadrants | s_b_diag.quadrants
+    assert diag_reg in (frozenset({0, 3}), frozenset({1, 2}))
+    s_pen_diag = generate_box_drop_slots(white_box, pen, placed_drops=[rec_m_diag, rec_b_diag])[0]
+    assert s_pen_diag.quadrants.isdisjoint(diag_reg)
+    assert s_pen_diag.slot_kind.startswith("strip_diag_")
+    assert s_pen_diag.strict_yaw is True
+
+    # Scenario 4 (Short thin item): fits in 1 single quadrant and avoids occupied regular quadrant
+    s_eraser = generate_box_drop_slots(white_box, eraser, placed_drops=[rec_mouse])[0]
+    assert len(s_eraser.quadrants) == 1
+    assert s_eraser.quadrants.isdisjoint(rec_mouse.quadrants)
+
 
 
