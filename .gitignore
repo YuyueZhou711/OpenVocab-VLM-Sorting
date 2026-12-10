@@ -15,3 +15,7 @@ __pycache__/
 /recordings/
 /outputs/
 /backups/
+
+# Local calibration/config backups stay local.
+*.bak
+*.bak_*
