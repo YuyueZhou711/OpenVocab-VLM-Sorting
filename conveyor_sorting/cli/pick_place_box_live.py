@@ -23,7 +23,7 @@ import numpy as np
 from litearm_sim2real.constants import (
     ARM_JOINTS,
     CONTROL_PERIOD_S,
-    D405_CONFIG_DIR,
+    DEFAULT_CONFIG_DIR,
     JOINT_POSITION_KEYS,
     OVERHEAD_CAM,
     OVERHEAD_CAM_DEPTH,
@@ -165,7 +165,7 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--mode", choices=["probe", "real"], default="probe")
     p.add_argument("--stage", choices=["hover", "full"], default="full")
-    p.add_argument("--config-dir", type=Path, default=D405_CONFIG_DIR)
+    p.add_argument("--config-dir", type=Path, default=DEFAULT_CONFIG_DIR)
     p.add_argument("--out-dir", type=Path, default=Path("outputs/pick_place_box"))
     p.add_argument("--sam3-url", type=str, default="", help="Thor SAM 3 server URL (e.g. http://192.168.55.1:8765)")
     p.add_argument(
@@ -469,6 +469,7 @@ def main() -> int:
                     stage=args.stage,
                     frame_callback=_on_frame,
                     phase_callback=_on_phase,
+                    gripper_telemetry_fn=lambda: follower.latest_gripper_telemetry,
                     initial_q_cmd=follower.current_arm_target_q,
                 )
                 moved_any = True
