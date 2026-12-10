@@ -31,43 +31,71 @@ from litearm_sim2real.config_cal import (
 from litearm_sim2real.constants import (
     ARM_JOINTS,
     CONTROL_PERIOD_S,
-    D405_CONFIG_DIR,
+    DEFAULT_CONFIG_DIR,
     GOAL_POSITION_KEYS,
     GRIPPER_JOINT,
     JOINT_POSITION_KEYS,
     PAD_TCP_OFFSET_Z_M,
     TIP_TCP_OFFSET_Z_M,
 )
+from litearm_sim2real.pick_place_box import OBSERVE_POSE_Q
 from litearm_sim2real.real_devices import (
     LiteArmRealFollowerDevice,
     RealSenseCameraDevice,
+    RemoteThorCameraDevice,
     create_real_device_layer,
+    probe_hardware_readonly,
 )
 from litearm_sim2real.safety import LiteArmSafetyAndIk
 
 
 def _build_calib_waypoints(
-    safety: LiteArmSafetyAndIk, q_start: np.ndarray
+    safety: LiteArmSafetyAndIk, q_start: np.ndarray, *, refine_workspace: bool = False
 ) -> list[tuple[np.ndarray, np.ndarray]]:
     """Builds 8 collision-free pitched-down calibration poses across 2 Z planes."""
-    targets_base = [
-        np.array([-0.10, 0.21, 0.230]),
-        np.array([0.00, 0.21, 0.230]),
-        np.array([0.10, 0.21, 0.230]),
-        np.array([0.10, 0.29, 0.230]),
-        np.array([0.00, 0.29, 0.275]),
-        np.array([-0.10, 0.29, 0.230]),
-        np.array([-0.06, 0.25, 0.275]),
-        np.array([0.06, 0.25, 0.275]),
-    ]
+    if refine_workspace:
+        # 8 collision-free poses ordered monotonically across 4 orthogonal tool azimuths
+        # (-v, -u/-v, -u/+v, +u/+v) at ~45 deg pitch so:
+        # (1) closed fingertip protrudes 170-260 px past wrist housing,
+        # (2) any TIP_TCP_OFFSET_Z_M error decouples cleanly from camera XY offset,
+        # and (3) every pose stays clear of OBSERVE_POSE_Q arm silhouette.
+        specs_refine = [
+            (np.array([-0.18, 0.34, 0.14]), (+0.55, +0.50, -0.67)),
+            (np.array([-0.18, 0.32, 0.19]), (+0.35, +0.62, -0.70)),
+            (np.array([-0.26, 0.30, 0.14]), (0.00, +0.75, -0.66)),
+            (np.array([-0.15, 0.28, 0.20]), (0.00, +0.70, -0.71)),
+            (np.array([-0.15, 0.24, 0.14]), (-0.75, +0.20, -0.63)),
+            (np.array([-0.22, 0.20, 0.20]), (-0.75, -0.10, -0.65)),
+            (np.array([-0.24, 0.20, 0.14]), (-0.50, -0.55, -0.67)),
+            (np.array([-0.22, 0.21, 0.14]), (-0.40, -0.62, -0.67)),
+        ]
+        targets_base = [pt for pt, _ in specs_refine]
+    else:
+        specs_refine = []
+        targets_base = [
+            np.array([-0.10, 0.21, 0.230]),
+            np.array([0.00, 0.21, 0.230]),
+            np.array([0.10, 0.21, 0.230]),
+            np.array([0.10, 0.29, 0.230]),
+            np.array([0.00, 0.29, 0.275]),
+            np.array([-0.10, 0.29, 0.230]),
+            np.array([-0.06, 0.25, 0.275]),
+            np.array([0.06, 0.25, 0.275]),
+        ]
 
     waypoints: list[tuple[np.ndarray, np.ndarray]] = []
     q_prev = q_start.copy()
-    for p_tip in targets_base:
+    for idx_wp, p_tip in enumerate(targets_base):
         j1_aim = float(np.arctan2(-p_tip[0], p_tip[1]))
-        z_ax = np.array([p_tip[0] * 0.6, p_tip[1] * 2.0, -0.78], dtype=np.float64)
+        if refine_workspace:
+            zv = specs_refine[idx_wp][1]
+            z_ax = np.array(zv, dtype=np.float64)
+        else:
+            z_ax = np.array([p_tip[0] * 0.6, p_tip[1] * 2.0, -0.78], dtype=np.float64)
         z_ax /= np.linalg.norm(z_ax)
         y_ax = np.cross(np.array([0.0, 0.0, 1.0]), z_ax)
+        if np.linalg.norm(y_ax) < 1e-6:
+            y_ax = np.array([1.0, 0.0, 0.0], dtype=np.float64)
         y_ax /= np.linalg.norm(y_ax)
         x_ax = np.cross(y_ax, z_ax)
         rot_down = np.column_stack([x_ax, y_ax, z_ax])
@@ -104,19 +132,22 @@ def _detect_closed_tip_bootstrap(
     *,
     uv_hint: tuple[float, float] | None = None,
     dir_uv: tuple[float, float] | None = None,
+    expected_d: float | None = None,
 ) -> tuple[float, float, float] | None:
     """Detects the closed dark fingertip apex via foreground delta vs parked frame.
 
     Works completely from scratch (no prior extrinsics needed) by segmenting the
     newly-entered dark foreground arm/gripper pixels relative to the parked clear
     frame, then locating the protruding fingertip apex along its principal axis
-    away from the arm entry edge. If an existing `uv_hint` & `dir_uv` are passed,
-    restricts search around the hint for refinement.
+    away from the arm entry edge. If `uv_hint`, `dir_uv`, and `expected_d` are
+    passed, restricts extraction to a narrow centerline & depth corridor around
+    the fingertip so gripper wings, upper links, and dark background patterns
+    cannot interfere.
     """
     h, w = dep.shape
     if uv_hint is not None:
         u0, v0 = float(uv_hint[0]), float(uv_hint[1])
-        half = 160
+        half = 65 if dir_uv is not None else 160
         x1, x2 = max(0, int(round(u0 - half))), min(w, int(round(u0 + half)))
         y1, y2 = max(0, int(round(v0 - half))), min(h, int(round(v0 + half)))
     else:
@@ -134,29 +165,61 @@ def _detect_closed_tip_bootstrap(
     valid_bg_d = (sub_bg_dep > 0.15) & (sub_bg_dep < 1.50)
     closer_than_bg = valid_d & ((~valid_bg_d) | ((sub_bg_dep - sub_dep) > 0.045))
 
-    # Moving dark gripper + arm pixels (closer than background and visually changed)
-    fg_dark = closer_than_bg & (gray < 85) & (rgb_diff > 20)
+    if uv_hint is not None and dir_uv is not None:
+        # Combine depth-confirmed foreground (works over black ChArUco squares) with
+        # RGB-confirmed foreground on D435i stereo depth holes (common on thin matte black fingertips).
+        depth_hit = closer_than_bg
+        if expected_d is not None and np.isfinite(expected_d):
+            depth_hit = depth_hit & (np.abs(sub_dep - float(expected_d)) <= 0.08)
+        fg_dark = (gray < 100) & (depth_hit | ((~valid_d) & (rgb_diff > 22)))
+    else:
+        fg_dark = closer_than_bg & (gray < 85) & (rgb_diff > 20)
+
     mask_u8 = (fg_dark.astype(np.uint8)) * 255
-    mask_u8 = cv2.morphologyEx(mask_u8, cv2.MORPH_OPEN, np.ones((5, 5), dtype=np.uint8))
-    mask_u8 = cv2.morphologyEx(mask_u8, cv2.MORPH_CLOSE, np.ones((7, 7), dtype=np.uint8))
+    mask_u8 = cv2.morphologyEx(mask_u8, cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8))
+    mask_u8 = cv2.morphologyEx(mask_u8, cv2.MORPH_CLOSE, np.ones((5, 5), dtype=np.uint8))
+
+    if uv_hint is not None and dir_uv is not None:
+        du, dv = float(dir_uv[0]), float(dir_uv[1])
+        ys_all, xs_all = np.where(mask_u8 > 0)
+        if len(xs_all) < 25:
+            return None
+        us_all = xs_all.astype(np.float64) + x1
+        vs_all = ys_all.astype(np.float64) + y1
+        rel_u = us_all - float(uv_hint[0])
+        rel_v = vs_all - float(uv_hint[1])
+        along = rel_u * du + rel_v * dv
+        perp = np.abs(-rel_u * dv + rel_v * du)
+        corr = (perp <= 14.0) & (along >= -35.0) & (along <= 25.0)
+        if int(np.count_nonzero(corr)) < 20:
+            return None
+        us_c = us_all[corr]
+        vs_c = vs_all[corr]
+        ys_c = ys_all[corr]
+        xs_c = xs_all[corr]
+        proj = us_c * du + vs_c * dv
+        p_hi = float(np.max(proj))
+        tip_sel = proj >= (p_hi - 4.0)
+        u_tip = float(np.median(us_c[tip_sel]))
+        v_tip = float(np.median(vs_c[tip_sel]))
+        ui = int(np.clip(round(u_tip - 5.0 * du), 3, w - 4))
+        vi = int(np.clip(round(v_tip - 5.0 * dv), 3, h - 4))
+        patch = dep[vi - 3 : vi + 4, ui - 3 : ui + 4]
+        valid_p = patch[(patch > 0.15) & (patch < 0.75)]
+        d_tip = float(np.median(valid_p)) if valid_p.size > 0 else float(np.median(sub_dep[ys_c, xs_c]))
+        return u_tip, v_tip, d_tip
 
     n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(mask_u8)
     if n_lbl <= 1:
         return None
 
-    # Pick largest foreground arm/gripper component (or best along dir_uv if hint provided)
     best_idx = -1
     best_score = -1e9
     for idx in range(1, n_lbl):
         area = int(stats[idx, cv2.CC_STAT_AREA])
         if area < 250:
             continue
-        if uv_hint is not None and dir_uv is not None:
-            ys, xs = np.where(labels == idx)
-            proj = (xs + x1 - uv_hint[0]) * dir_uv[0] + (ys + y1 - uv_hint[1]) * dir_uv[1]
-            score = float(np.percentile(proj, 95))
-        else:
-            score = float(area)
+        score = float(area)
         if score > best_score:
             best_score = score
             best_idx = idx
@@ -168,27 +231,20 @@ def _detect_closed_tip_bootstrap(
     us = xs.astype(np.float64) + x1
     vs = ys.astype(np.float64) + y1
 
-    if dir_uv is not None:
-        du, dv = float(dir_uv[0]), float(dir_uv[1])
-    else:
-        # Estimate arm-to-tip direction via PCA of foreground component, pointing
-        # away from the nearest image border / closer (higher) arm links.
-        pts_uv = np.column_stack([us, vs])
-        mean_uv = np.mean(pts_uv, axis=0)
-        centered = pts_uv - mean_uv
-        _, _, vt = np.linalg.svd(centered, full_matrices=False)
-        axis = vt[0]
-        # The tip is typically deeper (further from overhead camera, larger depth)
-        # than the upper wrist/forearm links entering from the mount side.
-        proj_tmp = centered @ axis
-        lo_sel = proj_tmp <= np.percentile(proj_tmp, 15)
-        hi_sel = proj_tmp >= np.percentile(proj_tmp, 85)
-        d_comp = sub_dep[ys, xs]
-        d_lo = float(np.median(d_comp[lo_sel])) if np.any(lo_sel) else 0.0
-        d_hi = float(np.median(d_comp[hi_sel])) if np.any(hi_sel) else 0.0
-        if d_lo > d_hi:
-            axis = -axis
-        du, dv = float(axis[0]), float(axis[1])
+    pts_uv = np.column_stack([us, vs])
+    mean_uv = np.mean(pts_uv, axis=0)
+    centered = pts_uv - mean_uv
+    _, _, vt = np.linalg.svd(centered, full_matrices=False)
+    axis = vt[0]
+    proj_tmp = centered @ axis
+    lo_sel = proj_tmp <= np.percentile(proj_tmp, 15)
+    hi_sel = proj_tmp >= np.percentile(proj_tmp, 85)
+    d_comp = sub_dep[ys, xs]
+    d_lo = float(np.median(d_comp[lo_sel])) if np.any(lo_sel) else 0.0
+    d_hi = float(np.median(d_comp[hi_sel])) if np.any(hi_sel) else 0.0
+    if d_lo > d_hi:
+        axis = -axis
+    du, dv = float(axis[0]), float(axis[1])
 
     proj = us * du + vs * dv
     p_hi = float(np.max(proj))
@@ -315,7 +371,24 @@ def _record_environment_interactive(config_dir: Path) -> int:
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--config-dir", type=Path, default=D405_CONFIG_DIR)
+    p.add_argument("--config-dir", type=Path, default=DEFAULT_CONFIG_DIR)
+    p.add_argument(
+        "--camera-url",
+        type=str,
+        default=None,
+        help="Optional Thor remote camera URL (default: auto-use local USB if detected, else http://192.168.55.1:8766).",
+    )
+    p.add_argument(
+        "--refine-existing",
+        action="store_true",
+        help="Refine existing extrinsics around OBSERVE_POSE_Q without folding to PARK_Q (keeps calibrated K/dist_coeffs).",
+    )
+    p.add_argument(
+        "--fixed-table-z",
+        type=float,
+        default=-0.0085,
+        help="Tabletop surface Z in base frame (m) used when config_dir has no calib_touches.json.",
+    )
     p.add_argument("--record-env", action="store_true", help="Interactive drag-teach for home/mount/table/place")
     p.add_argument(
         "--import-handeye-studio",
@@ -342,21 +415,40 @@ def main() -> int:
         return _record_environment_interactive(args.config_dir)
 
     cam_cfg = load_camera_config(args.config_dir)
-    cal = load_calibration_bundle(args.config_dir, allow_uncalibrated=True)
-    safety = LiteArmSafetyAndIk(mount_plane=cal.mount_plane, table_z_m=cal.table_z_m)
-    waypoints = _build_calib_waypoints(safety, cal.home_q)
+    refine_mode = bool(args.refine_existing or not (args.config_dir / "robot_home.json").exists())
+    cal = load_calibration_bundle(
+        args.config_dir,
+        allow_uncalibrated=True,
+        skip_safety_setup=refine_mode,
+        apply_xy_correction=False,
+    )
+    safety_table_z = float(args.fixed_table_z) + 0.0030 if refine_mode else float(cal.table_z_m)
+    q_park_eff = OBSERVE_POSE_Q.copy() if refine_mode else cal.home_q.copy()
+    safety = LiteArmSafetyAndIk(mount_plane=cal.mount_plane, table_z_m=safety_table_z)
+    waypoints = _build_calib_waypoints(safety, q_park_eff, refine_workspace=refine_mode)
     print(
         f"[cal] Validated {len(waypoints)} collision-free poses for "
         f"{cam_cfg.camera_model} ({cam_cfg.camera_serial}), "
-        f"prior_calibrated={cal.camera.extrinsics_calibrated}."
+        f"prior_calibrated={cal.camera.extrinsics_calibrated}, refine_mode={refine_mode}."
     )
     if args.dry_run:
         for i, (pt, q) in enumerate(waypoints):
-            print(f"  pose {i}: tip={np.round(pt, 3).tolist()} q={np.round(q, 3).tolist()}")
+            uv = cal.camera.base_to_pixel(pt) if cal.camera.extrinsics_calibrated else np.zeros(2)
+            print(f"  pose {i}: tip={np.round(pt, 3).tolist()} uv=({uv[0]:.1f},{uv[1]:.1f}) q={np.round(q, 3).tolist()}")
         return 0
 
+    hw = probe_hardware_readonly(realsense_serial=None)
+    if args.camera_url is None:
+        cam_url_eff = "" if hw.get("realsense_devices") else "http://192.168.55.1:8766"
+    else:
+        cam_url_eff = str(args.camera_url).strip()
+
     follower = LiteArmRealFollowerDevice(safety=safety, enable_motion=True)
-    cam = RealSenseCameraDevice(config_dir=args.config_dir)
+    if cam_url_eff:
+        print(f"[cal] Using remote Thor camera at {cam_url_eff}", flush=True)
+        cam: RealSenseCameraDevice | RemoteThorCameraDevice = RemoteThorCameraDevice(cam_url_eff)
+    else:
+        cam = RealSenseCameraDevice(config_dir=args.config_dir)
     follower.connect()
     try:
         cam.connect()
@@ -364,12 +456,24 @@ def main() -> int:
         follower.close()
         raise
 
-    k_mat = cam.k_matrix if cam.k_matrix is not None else cam_cfg.k_mat.copy()
-    dist_coeffs = cam.dist_coeffs if cam.dist_coeffs is not None else cam_cfg.dist_coeffs.copy()
+    # In refine mode, keep calibrated HandEye Studio K & dist_coeffs matching R_base_cam/p_base_cam.
+    if refine_mode and cal.camera.extrinsics_calibrated:
+        k_mat = cal.camera.k_mat.copy()
+        dist_coeffs = cal.camera.dist_coeffs.copy()
+    else:
+        k_mat = cam.k_matrix if cam.k_matrix is not None else cam_cfg.k_mat.copy()
+        dist_coeffs = cam.dist_coeffs if cam.dist_coeffs is not None else cam_cfg.dist_coeffs.copy()
 
-    dl = create_real_device_layer(follower, cam, control_period_seconds=CONTROL_PERIOD_S)
+    dl = create_real_device_layer(follower, control_period_seconds=CONTROL_PERIOD_S)
     jkeys = [JOINT_POSITION_KEYS[j] for j in (*ARM_JOINTS, GRIPPER_JOINT)]
     gkeys = [GOAL_POSITION_KEYS[j] for j in (*ARM_JOINTS, GRIPPER_JOINT)]
+
+    def capture_rgbd() -> tuple[np.ndarray, np.ndarray]:
+        m = cam.get_measurements()
+        return (
+            np.asarray(m["overhead_cam"], dtype=np.uint8),
+            np.asarray(m["overhead_cam_depth"], dtype=np.float32),
+        )
 
     def move_to(q_cmd_cur: np.ndarray, q_tgt: np.ndarray, grip: float, min_dur: float = 1.2) -> tuple[np.ndarray, dict]:
         max_delta = float(np.max(np.abs(q_tgt - q_cmd_cur)))
@@ -394,6 +498,7 @@ def main() -> int:
         return meas
 
     samples_3d: list[np.ndarray] = []
+    samples_z_ee: list[np.ndarray] = []
     samples_uv: list[tuple[float, float]] = []
     samples_d: list[float] = []
     panels: list[np.ndarray] = []
@@ -401,13 +506,12 @@ def main() -> int:
     try:
         dl.begin_stepping()
         q_cur = follower.current_arm_target_q
-        q_cur, _ = move_to(q_cur, cal.home_q, 1.0, min_dur=1.2)
+        q_cur, _ = move_to(q_cur, q_park_eff, 1.0, min_dur=1.2)
         _ = hold_at(q_cur, 0.0, 0.8)
 
         # Capture clean background frame while arm is parked
-        meas_bg = hold_at(q_cur, 0.0, 0.35)
-        bg_rgb = np.asarray(meas_bg["overhead_cam"], dtype=np.uint8)
-        bg_dep = np.asarray(meas_bg["overhead_cam_depth"], dtype=np.float32)
+        _ = hold_at(q_cur, 0.0, 0.35)
+        bg_rgb, bg_dep = capture_rgbd()
 
         use_hint = bool(cal.camera.extrinsics_calibrated)
         for idx, (_, q_wp) in enumerate(waypoints):
@@ -420,6 +524,7 @@ def main() -> int:
 
             uv_hint = None
             dir_uv = None
+            expected_d = None
             if use_hint:
                 uv_h = cal.camera.base_to_pixel(p_tip)
                 uv_f = cal.camera.base_to_pixel(p_ee)
@@ -428,13 +533,13 @@ def main() -> int:
                 if norm_uv > 1.0:
                     uv_hint = (float(uv_h[0]), float(uv_h[1]))
                     dir_uv = (float(d_uv[0] / norm_uv), float(d_uv[1] / norm_uv))
+                expected_d = float(((p_tip - cal.camera.p_base_cam) @ cal.camera.r_base_cam)[2])
 
-            rgb = np.asarray(meas["overhead_cam"], dtype=np.uint8)
-            dep = np.asarray(meas["overhead_cam_depth"], dtype=np.float32)
+            rgb, dep = capture_rgbd()
             det_uvd = _detect_closed_tip_bootstrap(
-                rgb, dep, bg_rgb, bg_dep, uv_hint=uv_hint, dir_uv=dir_uv
+                rgb, dep, bg_rgb, bg_dep, uv_hint=uv_hint, dir_uv=dir_uv, expected_d=expected_d
             )
-            print(f"[cal] pose {idx}: fk_tip={np.round(p_tip, 4).tolist()} det_uvd={det_uvd}")
+            print(f"[cal] pose {idx}: fk_tip={np.round(p_tip, 4).tolist()} uv_hint={tuple(round(v,1) for v in uv_hint) if uv_hint else None} det_uvd={det_uvd}")
 
             vis = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
             if uv_hint is not None:
@@ -444,6 +549,7 @@ def main() -> int:
             if det_uvd is not None:
                 u_t, v_t, d_t = det_uvd
                 samples_3d.append(p_tip)
+                samples_z_ee.append(r_ee[:, 2].copy())
                 samples_uv.append((u_t, v_t))
                 samples_d.append(d_t)
                 cv2.drawMarker(vis, (int(round(u_t)), int(round(v_t))), (0, 255, 0), cv2.MARKER_CROSS, 22, 2)
@@ -460,7 +566,7 @@ def main() -> int:
                 cv2.putText(vis, f"#{idx} NO TIP DETECTED", (20, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
             panels.append(cv2.resize(vis, (480, 270)))
 
-        q_cur, _ = move_to(q_cur, cal.home_q, 0.0, min_dur=1.2)
+        q_cur, _ = move_to(q_cur, q_park_eff, 0.0, min_dur=1.2)
         _ = hold_at(q_cur, 1.0, 0.4)
         dl.end_stepping()
     finally:
@@ -497,15 +603,40 @@ def main() -> int:
     pts_base = np.asarray(samples_3d, dtype=np.float64)
     pts_uv = np.asarray(samples_uv, dtype=np.float64)
 
-    ok, rvec, tvec, inliers = cv2.solvePnPRansac(
-        pts_base,
-        pts_uv,
-        k_mat,
-        dist_coeffs,
-        reprojectionError=4.5,
-        confidence=0.999,
-        flags=cv2.SOLVEPNP_EPNP,
-    )
+    if cal.camera.extrinsics_calibrated:
+        prior_uv = cal.camera.base_to_pixel(pts_base)
+        prior_px_errs = np.linalg.norm(prior_uv - pts_uv, axis=1)
+        print(
+            f"[cal] Prior extrinsics reproj error: mean={np.mean(prior_px_errs):.2f} px, "
+            f"max={np.max(prior_px_errs):.2f} px"
+        )
+
+    if refine_mode and cal.camera.extrinsics_calibrated:
+        r_cb_prior = cal.camera.r_base_cam.T
+        rvec_init, _ = cv2.Rodrigues(r_cb_prior)
+        tvec_init = (-r_cb_prior @ cal.camera.p_base_cam).reshape(3, 1)
+        ok, rvec, tvec, inliers = cv2.solvePnPRansac(
+            pts_base,
+            pts_uv,
+            k_mat,
+            dist_coeffs,
+            rvec=rvec_init.copy(),
+            tvec=tvec_init.copy(),
+            useExtrinsicGuess=True,
+            reprojectionError=5.0,
+            confidence=0.999,
+            flags=cv2.SOLVEPNP_ITERATIVE,
+        )
+    else:
+        ok, rvec, tvec, inliers = cv2.solvePnPRansac(
+            pts_base,
+            pts_uv,
+            k_mat,
+            dist_coeffs,
+            reprojectionError=4.5,
+            confidence=0.999,
+            flags=cv2.SOLVEPNP_EPNP,
+        )
     if not ok or inliers is None or len(inliers) < 5:
         ok, rvec, tvec = cv2.solvePnP(
             pts_base, pts_uv, k_mat, dist_coeffs, flags=cv2.SOLVEPNP_ITERATIVE
@@ -527,6 +658,80 @@ def main() -> int:
     r_cam_base, _ = cv2.Rodrigues(rvec)
     r_base_cam_new = r_cam_base.T
     p_base_cam_new = (-r_base_cam_new @ tvec.reshape(3)).ravel()
+
+    if refine_mode and cal.camera.extrinsics_calibrated:
+        delta_pos_mm = float(np.linalg.norm(p_base_cam_new - cal.camera.p_base_cam) * 1000.0)
+        r_diff = cal.camera.r_base_cam.T @ r_base_cam_new
+        cos_th = float(np.clip((np.trace(r_diff) - 1.0) * 0.5, -1.0, 1.0))
+        delta_rot_deg = float(np.rad2deg(np.arccos(cos_th)))
+        print(
+            f"[cal] Refinement delta vs prior: translation={delta_pos_mm:.2f} mm "
+            f"(dxyz={np.round((p_base_cam_new - cal.camera.p_base_cam)*1000, 2).tolist()} mm), "
+            f"rotation={delta_rot_deg:.2f} deg"
+        )
+        # Also evaluate pure XY translation (and optional decoupled delta_tcp_m) keeping
+        # R_base_cam and camera height Z fixed from 1617 HandEye Studio.
+        p_cam_inl = (pts_base[inl] - cal.camera.p_base_cam) @ cal.camera.r_base_cam
+        und_xy = cv2.undistortPoints(
+            pts_uv[inl].reshape(-1, 1, 2), k_mat, dist_coeffs
+        ).reshape(-1, 2)
+        p_cam_obs = np.column_stack(
+            [und_xy[:, 0] * p_cam_inl[:, 2], und_xy[:, 1] * p_cam_inl[:, 2], p_cam_inl[:, 2]]
+        )
+        p_base_obs = (p_cam_obs @ cal.camera.r_base_cam.T) + cal.camera.p_base_cam
+
+        # Least-squares joint fit: p_base_tip + dtcp * z_ee ≈ p_base_obs + [dxy_x, dxy_y, 0]
+        # -> solves [dxy_x, dxy_y, dtcp] cleanly when poses span diverse azimuths!
+        z_ee_inl = np.asarray(samples_z_ee, dtype=np.float64)[inl] if samples_z_ee else np.zeros((len(inl), 3))
+        if len(inl) >= 4 and np.any(np.abs(z_ee_inl[:, :2]) > 0.1):
+            a_rows = []
+            b_rows = []
+            for row_i in range(len(inl)):
+                res_xy = pts_base[inl[row_i], :2] - p_base_obs[row_i, :2]
+                zx_i, zy_i = float(z_ee_inl[row_i, 0]), float(z_ee_inl[row_i, 1])
+                a_rows.append([1.0, 0.0, -zx_i])
+                b_rows.append(float(res_xy[0]))
+                a_rows.append([0.0, 1.0, -zy_i])
+                b_rows.append(float(res_xy[1]))
+            sol_joint, *_ = np.linalg.lstsq(np.asarray(a_rows), np.asarray(b_rows), rcond=None)
+            dxy_m = sol_joint[:2]
+            dtcp_m = float(sol_joint[2])
+        else:
+            dxy_m = np.median(pts_base[inl, :2] - p_base_obs[:, :2], axis=0)
+            dtcp_m = 0.0
+
+        p_base_cam_xy = cal.camera.p_base_cam.copy()
+        p_base_cam_xy[:2] += dxy_m
+        pts_base_dtcp = pts_base[inl] + dtcp_m * z_ee_inl
+        rvec_prior, _ = cv2.Rodrigues(cal.camera.r_base_cam.T)
+        tvec_xy = (-cal.camera.r_base_cam.T @ p_base_cam_xy).reshape(3, 1)
+        proj_xy, _ = cv2.projectPoints(pts_base_dtcp, rvec_prior, tvec_xy, k_mat, dist_coeffs)
+        px_errs_xy = np.linalg.norm(proj_xy.reshape(-1, 2) - pts_uv[inl], axis=1)
+        print(
+            f"[cal] Pure-XY+dtcp fit: dxy={np.round(dxy_m*1000, 2).tolist()} mm, "
+            f"dtcp={dtcp_m*1000:+.2f} mm -> reproj mean={np.mean(px_errs_xy):.2f} px, max={np.max(px_errs_xy):.2f} px"
+        )
+
+        if delta_pos_mm > 45.0 or delta_rot_deg > 4.0:
+            print(
+                f"[cal] ABORTED --apply: refinement jump too large "
+                f"(delta={delta_pos_mm:.1f}mm, {delta_rot_deg:.2f}deg); inspect {sheet_path}!"
+            )
+            return 1
+        # If full 6-DoF PnP drifted Z (>3.5 mm) or rotation (>0.6 deg) while XY-only already
+        # explains the shift cleanly (<= 4.5 px), prefer the rigid XY shift + prior R_base_cam
+        # so tabletop Z calibration from HandEye Studio stays exact.
+        proj_pnp_tmp, _ = cv2.projectPoints(pts_base[inl], rvec, tvec, k_mat, dist_coeffs)
+        px_pnp_mean = float(np.mean(np.linalg.norm(proj_pnp_tmp.reshape(-1, 2) - pts_uv[inl], axis=1)))
+        dz_mm = abs(float((p_base_cam_new[2] - cal.camera.p_base_cam[2]) * 1000.0))
+        if (dz_mm > 3.5 or delta_rot_deg > 0.6) and float(np.mean(px_errs_xy)) <= max(4.5, px_pnp_mean + 1.0):
+            print(
+                f"[cal] Using stable pure-XY refinement (dz_pnp={dz_mm:.1f}mm, drot={delta_rot_deg:.2f}deg; "
+                f"XY mean={np.mean(px_errs_xy):.2f}px vs PnP mean={px_pnp_mean:.2f}px)."
+            )
+            r_base_cam_new = cal.camera.r_base_cam.copy()
+            p_base_cam_new = p_base_cam_xy
+            rvec, tvec = rvec_prior, tvec_xy
 
     pts_cam = (pts_base[inl] - p_base_cam_new) @ r_base_cam_new
     z_cam_true = pts_cam[:, 2]
@@ -573,12 +778,16 @@ def main() -> int:
                 "p_base_cam": p_base_cam_new.tolist(),
                 "offset_m": [0.0, 0.0, 0.0],
                 "xy_correction": None,
-                "depth_z_bias_m": depth_bias_est,
+                "depth_z_bias_m": (
+                    float(cal.camera.depth_z_bias_m)
+                    if refine_mode
+                    else depth_bias_est
+                ),
                 "reproj_px": float(np.mean(px_errs)),
-                "table_z_m": float(cal.table_z_m),
+                "table_z_m": float(args.fixed_table_z if refine_mode else cal.table_z_m),
                 "finished": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "note_live_cal": (
-                    f"{len(inl)}-inlier bootstrap PnP with distortion ({cam_cfg.camera_model}); "
+                    f"{len(inl)}-inlier {'refine' if refine_mode else 'bootstrap'} PnP with distortion ({cam_cfg.camera_model}); "
                     f"mean_3d_err={np.mean(err_3d_mm):.2f}mm"
                 ),
             }

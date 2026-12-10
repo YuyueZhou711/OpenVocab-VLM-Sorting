@@ -25,7 +25,7 @@ from litearm_sim2real.constants import (
     CAM_H,
     CAM_VISUAL_PRESET_DEFAULT,
     CAM_W,
-    D405_CONFIG_DIR,
+    DEFAULT_CONFIG_DIR,
     OVERHEAD_CAM,
     OVERHEAD_CAM_DEPTH,
     TIP_TCP_OFFSET_Z_M,
@@ -172,7 +172,7 @@ def main() -> int:
     parser.add_argument("--fps", type=int, default=CAM_FPS)
     parser.add_argument("--preset", type=str, default=CAM_VISUAL_PRESET_DEFAULT)
     parser.add_argument("--no-filters", action="store_true", help="Disable spatial+temporal depth filters")
-    parser.add_argument("--config-dir", type=Path, default=D405_CONFIG_DIR)
+    parser.add_argument("--config-dir", type=Path, default=DEFAULT_CONFIG_DIR)
     parser.add_argument("--out-dir", type=Path, default=Path("outputs/camera_setup"))
     parser.add_argument(
         "--reset-extrinsics",

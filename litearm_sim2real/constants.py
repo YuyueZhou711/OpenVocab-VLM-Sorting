@@ -19,14 +19,15 @@ ASSET_ROOT = Path(__file__).resolve().parent.parent / "assets" / "litearm"
 ROBOT_XML_PATH = ASSET_ROOT / "mjcf" / "robot.xml"
 LEGACY_D435I_CONFIG_DIR = Path(__file__).resolve().parent.parent / "hardware_config" / "config"
 D405_CONFIG_DIR = Path(__file__).resolve().parent.parent / "hardware_config" / "d405"
-DEFAULT_CONFIG_DIR = D405_CONFIG_DIR
+D435I_CONFIG_DIR = Path(__file__).resolve().parent.parent / "hardware_config" / "d435i"
+DEFAULT_CONFIG_DIR = D435I_CONFIG_DIR
 
 # Hardware buses
 ARM_PORT_DEFAULT: str | None = None  # auto-discover USB CDC 1d50:606f
 CAN_CHANNEL = "can0"
 CAN_BITRATE = 1_000_000
-REALSENSE_MODEL_DEFAULT = "RealSense D405"
-REALSENSE_SERIAL_DEFAULT = "352122273814"
+REALSENSE_MODEL_DEFAULT = "RealSense D435I"
+REALSENSE_SERIAL_DEFAULT = "406122071187"
 
 # Canonical 8-DOF order: 7 revolute joints (rad) + normalized gripper [0, 1]
 ARM_JOINTS = tuple(f"joint{i}" for i in range(1, 8))
@@ -84,6 +85,12 @@ TIP_TCP_OFFSET_Z_M = 0.1626
 # Verified gains for joint_follow (<= firmware mit_kp_max; gentle wrist gains)
 ARM_FOLLOW_KP = (80.0, 80.0, 70.0, 70.0, 40.0, 40.0, 35.0)
 ARM_FOLLOW_KD = (3.0, 3.0, 2.5, 2.5, 2.0, 2.0, 1.8)
+
+# LiteGrip end-effector payload for LiteArm firmware gravity feedforward (`arm.set_payload`).
+# Matches robot.xml gripper_base (0.5063 kg) + 2x sliders (0.0710 kg) = 0.577 kg at ee_link +Z ~55 mm;
+# verified on live LiteArm1.11.0-7J to cut J2/J4/J6 torque error >60% and eliminate -40 mm drop overshoot.
+LITEGRIP_PAYLOAD_MASS_KG = 0.58
+LITEGRIP_PAYLOAD_COM_M = (0.0, 0.0, 0.055)
 
 # Park pose from hardware_config/config/robot_home.json (folded UP above camera FOV)
 PARK_Q = np.array(

@@ -40,6 +40,8 @@ from litearm_sim2real.constants import (
     JOINT_BOUNDS,
     JOINT_POSITION_KEYS,
     JOINTS,
+    LITEGRIP_PAYLOAD_COM_M,
+    LITEGRIP_PAYLOAD_MASS_KG,
     OVERHEAD_CAM,
     OVERHEAD_CAM_DEPTH,
     REALSENSE_SERIAL_DEFAULT,
@@ -628,6 +630,8 @@ class LiteArmRealFollowerDevice(reaf_device.Device):
         grip_max_lead_mm: float = 1.5,
         max_step_rad: float = 0.12,
         enable_motion: bool = True,
+        payload_mass_kg: float = LITEGRIP_PAYLOAD_MASS_KG,
+        payload_com_m: tuple[float, float, float] = LITEGRIP_PAYLOAD_COM_M,
     ) -> None:
         self._safety = safety
         self._arm_port = arm_port
@@ -640,6 +644,8 @@ class LiteArmRealFollowerDevice(reaf_device.Device):
         self._grip_max_lead_mm = float(grip_max_lead_mm)
         self._max_step_rad = float(max_step_rad)
         self._enable_motion = bool(enable_motion)
+        self._payload_mass_kg = max(0.0, float(payload_mass_kg))
+        self._payload_com_m = tuple(float(x) for x in payload_com_m)
 
         self._arm = None
         self._gripper = None
@@ -726,6 +732,12 @@ class LiteArmRealFollowerDevice(reaf_device.Device):
                 if not arm.get_state(refresh=True, timeout=0.2).value.enabled:
                     self.close()
                     raise RuntimeError("LiteArm failed to report enabled after reset()+enable()")
+
+            # Configure LiteGrip payload mass & CoM in firmware gravity feedforward BEFORE
+            # starting the 50 Hz joint_follow loop so G(q) compensates the 0.58 kg gripper
+            # without thread contention or mid-motion torque jumps.
+            if self._payload_mass_kg > 0.0 and hasattr(arm, "set_payload"):
+                arm.set_payload(self._payload_mass_kg, self._payload_com_m)
 
             st_now = arm.get_status_now(timeout=0.5).value
             self._arm_target_q = np.asarray(st_now.q, dtype=np.float64)
