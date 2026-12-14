@@ -1018,7 +1018,7 @@ def test_round_gift_box_single_receptacle_detection() -> None:
     from conveyor_sorting.cli.sort_items_boxes_live import DEFAULT_BOX_PROMPTS
     from litearm_sim2real.pick_place_box import detect_items_and_boxes_rgbd_with_stats
 
-    for prompt in ("open round box", "round box", "round gift box"):
+    for prompt in ("open round box", "round box", "round gift box", "round container"):
         assert prompt in DEFAULT_BOX_PROMPTS["white_box"]
     assert "round cardboard box" in DEFAULT_BOX_PROMPTS["brown_box"]
 
@@ -1346,3 +1346,210 @@ def test_damped_drop_descent_settle_payload_defaults_and_table_z() -> None:
     assert seen_order.index("descend_drop") < seen_order.index("drop_settle") < seen_order.index("release")
     # Peak joint speed during descend_drop stays strictly under 1.0 rad/s (<= 0.020 rad per 20 ms tick)
     assert dl.max_drop_step_rad / 0.02 <= 1.0
+
+
+def test_heavy_lying_spray_bottle_equator_grip_and_centered_round_box_drop() -> None:
+    """Heavy lying spray bottle grips equator firmly (~40N) and centers full length+nozzle in round box."""
+    from types import SimpleNamespace
+
+    from conveyor_sorting.perception.graspgen_client import GraspGenResponse
+    from litearm_sim2real.pick_place_box import (
+        DetectedBox,
+        DetectedItem,
+        OBSERVE_POSE_Q,
+        PickPlaceBoxController,
+        PlacedBoxDrop,
+        enrich_item_with_graspgen,
+        generate_box_drop_slots,
+        is_long_lying_for_box,
+        is_long_thin_for_box,
+    )
+
+    round_box = DetectedBox(
+        center_base=np.array([-0.024, 0.480, -0.001], dtype=np.float64),
+        rim_z_m=0.071,
+        span_xy_m=(0.213, 0.187),
+        centroid_uv=(600.0, 200.0),
+        score=0.52,
+        label="white_box",
+        matched_prompt="open round box",
+    )
+    # 19.5 cm lying spray bottle (heavy body center at y=0.31, low nozzle pulls full midpoint to y=0.28)
+    spray_bottle = DetectedItem(
+        center_base=np.array([0.185, 0.310, -0.001], dtype=np.float64),
+        table_z_m=-0.001,
+        top_z_m=0.071,  # 7.2 cm stereo height on a 4.5 cm cylinder
+        height_m=0.072,
+        width_minor_m=0.045,
+        width_major_m=0.145,
+        grasp_yaw_rad=0.0,  # jaw X, bottle barrel Y
+        centroid_uv=(760.0, 380.0),
+        area_px=3800,
+        label="bottle",
+        score=0.94,
+        target_box_key="white_box",
+        vlm_category="beverage",
+        vlm_confidence=0.95,
+        full_center_xy=(0.185, 0.280),
+        full_length_m=0.195,
+        full_axis_yaw_rad=0.5 * np.pi,
+    )
+    assert is_long_thin_for_box(spray_bottle, round_box) is False
+    assert is_long_lying_for_box(spray_bottle, round_box) is True
+
+    # Even with 3 smaller items already placed in quadrants Q1, Q2, Q4, extra-long bottle picks centered slot
+    prior = [
+        PlacedBoxDrop(xy=(0.014, 0.442), quadrants=frozenset({0}), is_thin=False),
+        PlacedBoxDrop(xy=(-0.062, 0.442), quadrants=frozenset({1}), is_thin=False),
+        PlacedBoxDrop(xy=(-0.062, 0.506), quadrants=frozenset({3}), is_thin=False),
+    ]
+    slots = generate_box_drop_slots(round_box, spray_bottle, placed_drops=prior)
+    assert slots[0].slot_kind.startswith(("strip_center_", "strip_diag_"))
+    assert np.allclose(slots[0].xy, round_box.center_base[:2], atol=1e-4)
+
+    ctrl = PickPlaceBoxController(
+        config_dir=D405_CONFIG_DIR,
+        skip_safety_setup=True,
+        table_z_m=-0.003,
+        gravity_sag_z_m=0.005,
+        safety_gravity_sag_z_m=0.005,
+    )
+    plan = ctrl.plan_pick_and_place(
+        spray_bottle, round_box, q_start=OBSERVE_POSE_Q, placed_drops=prior
+    )
+    fk_pick = ctrl.safety.fk_pad_tcp(plan.q_pick)
+    fk_drop = ctrl.safety.fk_pad_tcp(plan.q_drop)
+    # 1) Rigid bottle MUST NOT use soft 14 N capping; uses full firm clamping
+    assert plan.soft_target_force_n == 0.0
+    # 2) Pad descends cleanly to cylinder equator (~22-24 mm + sag), not inflated 30+ mm top curve
+    assert float(fk_pick[2, 3]) <= spray_bottle.table_z_m + 0.025 + 0.005
+    # 3) Off-center grasp (-3 cm from full_center_xy along barrel) is compensated so full bottle
+    #    midpoint lands near box center (-0.024, 0.480) -> both base & nozzle stay inside rim!
+    axis_pick = np.array([0.0, 1.0])
+    s_along = float(np.dot(np.array([0.185, 0.280]) - fk_pick[:2, 3], axis_pick))
+    jp = fk_pick[:2, 1] / np.linalg.norm(fk_pick[:2, 1])
+    jd = fk_drop[:2, 1] / np.linalg.norm(fk_drop[:2, 1])
+    cos_r = float(np.clip(np.dot(jp, jd), -1.0, 1.0))
+    sin_r = float(jp[0] * jd[1] - jp[1] * jd[0])
+    axis_drop = np.array([cos_r * axis_pick[0] - sin_r * axis_pick[1], sin_r * axis_pick[0] + cos_r * axis_pick[1]])
+    landed_mid = fk_drop[:2, 3] + s_along * axis_drop
+    assert np.hypot(landed_mid[0] - round_box.center_base[0], landed_mid[1] - round_box.center_base[1]) < 0.015
+
+    # Verify enrich_item_with_graspgen keeps lying bottle within 2.4 cm of CoM and caps pad Z near equator
+    k_mat = np.array([[600.0, 0.0, 320.0], [0.0, 600.0, 240.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    r_bc = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float64)
+    p_bc = np.array([0.185, 0.310, 0.60], dtype=np.float64)
+    t_bc = np.eye(4, dtype=np.float64)
+    t_bc[:3, :3], t_bc[:3, 3] = r_bc, p_bc
+    t_cb = np.linalg.inv(t_bc)
+    cal = SimpleNamespace(k_mat=k_mat, r_base_cam=r_bc, p_base_cam=p_bc)
+    depth_m = np.full((480, 640), 0.60, dtype=np.float32)
+    mask = np.zeros((480, 640), dtype=bool)
+    mask[200:280, 300:340] = True
+    depth_m[200:280, 300:340] = 0.53  # h = 7 cm
+
+    def _gg_pose(pos_ref: np.ndarray) -> np.ndarray:
+        t_root = np.eye(4, dtype=np.float64)
+        # Panda +Z = -Z_base, +X = +X_base, +Y = -Y_base
+        r_ref = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float64)
+        t_root[:3, :3] = r_ref
+        t_root[:3, 3] = pos_ref - (0.10527314 - 0.004) * r_ref[:, 2]
+        return t_cb @ t_root
+
+    # Candidate 1: 3.4 cm off-center (old 3.8 cm cap allowed it, now rejected!)
+    # Candidate 2: centered at (0.185, 0.310, 0.024) -> accepted!
+    g_far = _gg_pose(np.array([0.185, 0.344, 0.024]))
+    g_mid = _gg_pose(np.array([0.185, 0.310, 0.024]))
+
+    class _MockGG:
+        def predict_from_points(self, pts, **_kw):
+            return GraspGenResponse(
+                gripper_name="franka_panda",
+                grasps_cam=np.stack([g_far, g_mid], axis=0),
+                confidences=np.array([0.85, 0.60], dtype=np.float64),
+                object_center_cam=np.zeros(3),
+                num_object_points=100,
+                num_raw_grasps=2,
+                collision_filtered=True,
+                timing_ms={},
+            )
+
+    from dataclasses import replace
+
+    enriched, _ = enrich_item_with_graspgen(
+        replace(spray_bottle, mask_bool=mask), depth_m, cal, _MockGG()
+    )
+    assert len(enriched.graspgen_candidates) == 1
+    assert abs(float(enriched.graspgen_candidates[0].pad_pos_ref[1]) - 0.310) < 0.01
+
+
+def test_black_multi_compartment_organizer_box_detection() -> None:
+    """Black 3x2 organizer box maps to brown_box via DEFAULT_BOX_PROMPTS without leaking in-box items."""
+    from dataclasses import dataclass
+
+    from conveyor_sorting.cli.sort_items_boxes_live import DEFAULT_BOX_PROMPTS
+    from litearm_sim2real.pick_place_box import detect_items_and_boxes_rgbd_with_stats
+
+    for prompt in ("black organizer box", "black compartment box", "black storage box"):
+        assert prompt in DEFAULT_BOX_PROMPTS["brown_box"]
+
+    cal = load_calibration_bundle(D405_CONFIG_DIR, skip_safety_setup=True).camera
+    h, w = 720, 1280
+    u_g, v_g = np.meshgrid(np.arange(w, dtype=np.float64), np.arange(h, dtype=np.float64))
+    z_tbl = -0.001
+    t_cam = cal.r_base_cam
+    p0 = cal.p_base_cam
+    fx, fy, cx_k, cy_k = cal.k_mat[0, 0], cal.k_mat[1, 1], cal.k_mat[0, 2], cal.k_mat[1, 2]
+    dirs_cam = np.stack([(u_g - cx_k) / fx, (v_g - cy_k) / fy, np.ones_like(u_g)], axis=-1)
+    dirs_base = dirs_cam @ t_cam.T
+    dz_per_d = np.where(np.abs(dirs_base[..., 2]) > 1e-5, dirs_base[..., 2], -1.0)
+    depth_m = ((z_tbl - p0[2]) / dz_per_d).astype(np.float32)
+    rgb = np.full((h, w, 3), 220, dtype=np.uint8)
+
+    # Black organizer box at (-0.035, 0.491), ~27 x 16 cm, ~9 cm rim height
+    uv_box = cal.base_to_pixel(np.array([-0.035, 0.491, z_tbl + 0.090]))
+    bu, bv = int(round(uv_box[0])), int(round(uv_box[1]))
+    m_org = np.zeros((h, w), dtype=bool)
+    m_org[bv - 80 : bv + 80, bu - 140 : bu + 140] = True
+    depth_m[m_org] = (((z_tbl + 0.090) - p0[2]) / dz_per_d[m_org]).astype(np.float32)
+
+    # Occupied item sitting inside top-left compartment must be suppressed by inside_box
+    m_inbox = np.zeros((h, w), dtype=bool)
+    m_inbox[bv - 50 : bv - 10, bu - 110 : bu - 65] = True
+
+    @dataclass
+    class _Det:
+        prompt: str
+        score: float
+        mask: np.ndarray
+
+    @dataclass
+    class _Resp:
+        detections: list
+        timing_ms: dict
+
+    class _FakeSAM3:
+        def segment(self, rgb_in, **kwargs):
+            return _Resp(
+                detections=[
+                    _Det("black organizer box", 0.90, m_org),
+                    _Det("tool", 0.85, m_inbox),
+                ],
+                timing_ms={},
+            )
+
+    items, boxes, stats = detect_items_and_boxes_rgbd_with_stats(
+        rgb,
+        depth_m,
+        cal,
+        sam3_client=_FakeSAM3(),
+        box_prompts_by_key=DEFAULT_BOX_PROMPTS,
+        item_prompt_to_box={"tool": ""},
+        fixed_table_z_m=z_tbl,
+    )
+    assert set(boxes.keys()) == {"brown_box"}
+    assert boxes["brown_box"].matched_prompt == "black organizer box"
+    assert abs(float(boxes["brown_box"].center_base[0]) - (-0.035)) < 0.035
+    assert boxes["brown_box"].rim_z_m >= z_tbl + 0.065
+    assert len(items) == 0
+    assert stats.item_drop_counts.get("inside_box", 0) == 1

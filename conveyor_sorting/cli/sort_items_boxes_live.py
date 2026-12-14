@@ -51,7 +51,7 @@ from litearm_sim2real.pick_place_box import (
     classify_items_with_qwen,
     detect_items_and_boxes_rgbd_with_stats,
     enrich_item_with_graspgen,
-    is_long_thin_for_box,
+    is_long_lying_for_box,
     is_slender_thin_item,
 )
 from litearm_sim2real.real_devices import (
@@ -77,6 +77,9 @@ DEFAULT_BOX_PROMPTS: dict[str, tuple[str, ...]] = {
         "open round box",
         "round box",
         "round gift box",
+        # Thor SAM 3 grounds the red shredded-paper round gift box only with this
+        # generic phrase; the "round gift box"/"open round box" wording returns 0 dets.
+        "round container",
     ),
     "brown_box": (
         "cardboard box",
@@ -84,6 +87,11 @@ DEFAULT_BOX_PROMPTS: dict[str, tuple[str, ...]] = {
         "wooden tray",
         "wood tray",
         "round cardboard box",
+        "black organizer box",
+        "black compartment box",
+        "black storage box",
+        "divided organizer box",
+        "black box",
     ),
 }
 
@@ -743,7 +751,7 @@ def main() -> int:
                 all_ok = False
                 continue
             reserve_thin = any(
-                other.target_box_key == bx.label and is_long_thin_for_box(other, bx)
+                other.target_box_key == bx.label and is_long_lying_for_box(other, bx)
                 for other in items[idx + 1 :]
             )
             t0 = time.perf_counter()
@@ -1256,7 +1264,7 @@ def main() -> int:
                         reserve_thin = any(
                             i_other != idx_cand
                             and other.target_box_key == bx.label
-                            and is_long_thin_for_box(other, bx)
+                            and is_long_lying_for_box(other, bx)
                             for i_other, other in enumerate(items)
                         )
                         keep_unfold_chain = len(queued_entries) > 1
@@ -1617,7 +1625,7 @@ def main() -> int:
                     reserve_thin = any(
                         i_other != idx_cand
                         and other.target_box_key == bx.label
-                        and is_long_thin_for_box(other, bx)
+                        and is_long_lying_for_box(other, bx)
                         for i_other, other in enumerate(items)
                     )
                     try:

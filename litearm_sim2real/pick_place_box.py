@@ -54,6 +54,9 @@ class DetectedItem:
     vlm_category: str = ""
     vlm_confidence: float = 0.0
     top_cap_xy: tuple[float, float] | None = None
+    full_center_xy: tuple[float, float] | None = None
+    full_length_m: float | None = None
+    full_axis_yaw_rad: float | None = None
 
 
 @dataclass(frozen=True)
@@ -256,6 +259,27 @@ def is_compressible_item(item: DetectedItem) -> bool:
     return any(kw in desc for kw in _COMPRESSIBLE_KEYWORDS)
 
 
+def _item_effective_length_m(item: DetectedItem) -> float:
+    """Returns full footprint length including low collars/nozzles when available."""
+    return max(float(item.width_major_m), float(item.full_length_m or 0.0))
+
+
+def _is_rigid_item(item: DetectedItem) -> bool:
+    """True for rigid bottles/cans/jars/containers or bulky elongated bodies needing firm grip."""
+    if is_compressible_item(item):
+        return False
+    desc = f"{getattr(item, 'label', '')} {getattr(item, 'vlm_category', '')}".lower()
+    if any(kw in desc for kw in _RIGID_CONTAINER_KEYWORDS):
+        return True
+    return _item_effective_length_m(item) >= 0.12 and float(item.width_minor_m) >= 0.032
+
+
+def _is_round_box(box: DetectedBox) -> bool:
+    """True when the receptacle metadata indicates a round/circular container or dish."""
+    desc = f"{getattr(box, 'matched_prompt', '')} {getattr(box, 'label', '')}".lower()
+    return any(kw in desc for kw in ("round", "circular", "bowl", "plate", "dish"))
+
+
 def _prefers_level_jaw_pick(item: DetectedItem) -> bool:
     """Recognizes flat barrels and shallow cases that fit between the LiteGrip tips."""
     width = item.width_minor_m
@@ -272,6 +296,21 @@ def is_long_thin_for_box(item: DetectedItem, box: DetectedBox) -> bool:
         return False
     span_long = max(float(box.span_xy_m[0]), float(box.span_xy_m[1]))
     return float(item.width_major_m) > (0.50 * span_long - 0.015)
+
+
+def is_long_lying_for_box(item: DetectedItem, box: DetectedBox) -> bool:
+    """True when any lying item (slender pen OR bulky bottle) needs a 2-quadrant strip or center diameter."""
+    if is_long_thin_for_box(item, box):
+        return True
+    h = float(item.height_m)
+    if h >= 0.125:
+        return False
+    w_min = max(1e-3, float(item.width_minor_m))
+    length_m = _item_effective_length_m(item)
+    if w_min > 0.068 or (length_m / w_min) < 2.2:
+        return False
+    span_long = max(float(box.span_xy_m[0]), float(box.span_xy_m[1]))
+    return length_m > (0.50 * span_long - 0.015)
 
 
 def _segment_footprint_xy(
@@ -348,7 +387,8 @@ def generate_box_drop_slots(
     bx, by = float(box.center_base[0]), float(box.center_base[1])
     sx, sy = float(box.span_xy_m[0]), float(box.span_xy_m[1])
     is_thin = float(item.height_m) < 0.032
-    long_thin = is_long_thin_for_box(item, box)
+    is_slender = is_slender_thin_item(item)
+    long_thin = is_long_lying_for_box(item, box)
 
     records = _normalize_placed_drops(box, placed_xy=placed_xy, placed_drops=placed_drops)
     occ_regular: set[int] = set()
@@ -375,20 +415,25 @@ def generate_box_drop_slots(
     long_strips = (frozenset({0, 1}), frozenset({2, 3})) if long_is_x else (frozenset({0, 2}), frozenset({1, 3}))
 
     if long_thin:
-        length_m = float(item.width_major_m)
+        length_m = _item_effective_length_m(item)
         span_long = max(sx, sy)
         span_short = min(sx, sy)
-        # Keep elongated items (pens, markers, screwdrivers) well clear of box walls:
+        is_round_container = _is_round_box(box)
+        # Keep elongated items (pens, markers, screwdrivers, bottles) well clear of box walls:
         # >= 5.0 cm lateral margin from outer rim and <= 2.2 cm (2.0 cm on +y) offset from
-        # center so both the tool handle and the opening 80 mm gripper jaws never clip walls.
+        # center so both the body/nozzle and the opening 80 mm gripper jaws never clip walls.
         lat_margin = max(0.050, 0.50 * float(item.width_minor_m) + 0.036)
         rx_lat = max(0.0, min(0.022, 0.50 * sx - lat_margin))
         ry_neg_lat = max(0.0, min(0.022, 0.50 * sy - lat_margin))
         ry_pos_lat = max(0.0, min(0.020, 0.50 * sy - lat_margin))
-        # Extra-long tools (e.g. 16-18 cm screwdriver in a 19 cm box) leave < 1.6 cm per end
-        # along the straight long axis; promote open diagonal slots (~23-25 cm) ahead of straight
-        # strips so neither end hits the box rim even with slight off-center grasping.
-        extra_long = length_m > (span_long - 0.032)
+        # Extra-long items (> span_long - 3.2 cm on rectangles, or > span_short - 4.5 cm on
+        # round boxes where off-center chords shrink) prefer center-passing orientations so
+        # neither end (e.g. bottle base or spray nozzle) overhangs the rim.
+        extra_long = (
+            length_m > (span_short - 0.045)
+            if is_round_container
+            else length_m > (span_long - 0.032)
+        )
 
         # Jaw-opening yaw is perpendicular to the barrel (barrel_angle + pi/2).
         yaw_barrel_x = 0.5 * np.pi
@@ -445,49 +490,58 @@ def generate_box_drop_slots(
                 if ry_pos_lat >= 0.010:
                     _add_strip(short_rank, (bx, by + ry_pos_lat), 0.0, frozenset({2, 3}), "strip_short_pos_y")
 
-        # 3) Diagonal 2-quadrant strips (primary when extra_long; fallback when opposite diagonals are occupied)
+        # 3) Centered 2-quadrant / diameter strips (primary when extra_long; fallback when opposite diagonals are occupied)
         diag_rank = 0 if extra_long else 2
+        if is_round_container and extra_long:
+            _add_strip(0, (bx, by), 0.0, frozenset({0, 1, 2, 3}), "strip_center_x")
+            _add_strip(0, (bx, by), 0.5 * np.pi, frozenset({0, 1, 2, 3}), "strip_center_y")
         diag_ang_q2q3 = float(np.arctan2(sy, sx))
         diag_ang_q1q4 = float(np.arctan2(-sy, sx))
         _add_strip(diag_rank, (bx, by), diag_ang_q2q3, frozenset({1, 2}), "strip_diag_q2q3")
         _add_strip(diag_rank, (bx, by), diag_ang_q1q4, frozenset({0, 3}), "strip_diag_q1q4")
 
-        # 4) Pen-only parallel sub-lanes inside a long-axis half-strip that has thin item(s) ONLY
-        #    (zero regular/tall items); keep >= 4.5 cm from outer rim so even a 2nd pen never hugs the wall.
-        if long_is_x:
-            max_y_lane = max(0.010, 0.50 * sy - 0.045)
-            if frozenset({0, 1}).isdisjoint(occ_regular) and not frozenset({0, 1}).isdisjoint(occ_thin):
-                inner_y = by - max(0.008, ry_neg_lat - 0.014)
-                outer_y = by - min(max_y_lane, ry_neg_lat + 0.012)
-                for sy_lane in (inner_y, outer_y):
-                    _add_strip(3, (bx, float(sy_lane)), 0.0, frozenset({0, 1}), "strip_thin_sublane_neg_y")
-            if frozenset({2, 3}).isdisjoint(occ_regular) and not frozenset({2, 3}).isdisjoint(occ_thin):
-                inner_y = by + max(0.008, ry_pos_lat - 0.014)
-                outer_y = by + min(max_y_lane, ry_pos_lat + 0.012)
-                for sy_lane in (inner_y, outer_y):
-                    _add_strip(3, (bx, float(sy_lane)), 0.0, frozenset({2, 3}), "strip_thin_sublane_pos_y")
-        else:
-            max_x_lane = max(0.010, 0.50 * sx - 0.045)
-            if frozenset({0, 2}).isdisjoint(occ_regular) and not frozenset({0, 2}).isdisjoint(occ_thin):
-                inner_x = bx + max(0.008, rx_lat - 0.014)
-                outer_x = bx + min(max_x_lane, rx_lat + 0.012)
-                for sx_lane in (inner_x, outer_x):
-                    _add_strip(3, (float(sx_lane), by), 0.5 * np.pi, frozenset({0, 2}), "strip_thin_sublane_pos_x")
-            if frozenset({1, 3}).isdisjoint(occ_regular) and not frozenset({1, 3}).isdisjoint(occ_thin):
-                inner_x = bx - max(0.008, rx_lat - 0.014)
-                outer_x = bx - min(max_x_lane, rx_lat + 0.012)
-                for sx_lane in (inner_x, outer_x):
-                    _add_strip(3, (float(sx_lane), by), 0.5 * np.pi, frozenset({1, 3}), "strip_thin_sublane_neg_x")
+        # 4) Pen-only parallel sub-lanes inside a long-axis half-strip that has slender thin item(s) ONLY
+        #    (never stack bulky >=4cm bottles on 1.2cm lanes); keep >= 4.5 cm from outer rim.
+        if is_slender:
+            if long_is_x:
+                max_y_lane = max(0.010, 0.50 * sy - 0.045)
+                if frozenset({0, 1}).isdisjoint(occ_regular) and not frozenset({0, 1}).isdisjoint(occ_thin):
+                    inner_y = by - max(0.008, ry_neg_lat - 0.014)
+                    outer_y = by - min(max_y_lane, ry_neg_lat + 0.012)
+                    for sy_lane in (inner_y, outer_y):
+                        _add_strip(3, (bx, float(sy_lane)), 0.0, frozenset({0, 1}), "strip_thin_sublane_neg_y")
+                if frozenset({2, 3}).isdisjoint(occ_regular) and not frozenset({2, 3}).isdisjoint(occ_thin):
+                    inner_y = by + max(0.008, ry_pos_lat - 0.014)
+                    outer_y = by + min(max_y_lane, ry_pos_lat + 0.012)
+                    for sy_lane in (inner_y, outer_y):
+                        _add_strip(3, (bx, float(sy_lane)), 0.0, frozenset({2, 3}), "strip_thin_sublane_pos_y")
+            else:
+                max_x_lane = max(0.010, 0.50 * sx - 0.045)
+                if frozenset({0, 2}).isdisjoint(occ_regular) and not frozenset({0, 2}).isdisjoint(occ_thin):
+                    inner_x = bx + max(0.008, rx_lat - 0.014)
+                    outer_x = bx + min(max_x_lane, rx_lat + 0.012)
+                    for sx_lane in (inner_x, outer_x):
+                        _add_strip(3, (float(sx_lane), by), 0.5 * np.pi, frozenset({0, 2}), "strip_thin_sublane_pos_x")
+                if frozenset({1, 3}).isdisjoint(occ_regular) and not frozenset({1, 3}).isdisjoint(occ_thin):
+                    inner_x = bx - max(0.008, rx_lat - 0.014)
+                    outer_x = bx - min(max_x_lane, rx_lat + 0.012)
+                    for sx_lane in (inner_x, outer_x):
+                        _add_strip(3, (float(sx_lane), by), 0.5 * np.pi, frozenset({1, 3}), "strip_thin_sublane_neg_x")
 
         def _strip_sort_key(entry: tuple[int, BoxDropSlot]) -> tuple[int, int, float, float]:
             kind_rank, slot = entry
             free_all = slot.quadrants.isdisjoint(occ_all)
             free_regular = slot.quadrants.isdisjoint(occ_regular)
-            is_diag = slot.slot_kind.startswith("strip_diag_")
-            if free_all and ((extra_long and is_diag) or (not extra_long and not is_diag and kind_rank in (0, 1))):
-                tier = 0  # primary conflict-free channel (diagonal for extra-long; straight strip otherwise)
+            is_centered = slot.slot_kind.startswith(("strip_diag_", "strip_center_"))
+            if free_all and ((extra_long and is_centered) or (not extra_long and not is_centered and kind_rank in (0, 1))):
+                tier = 0  # primary conflict-free channel
             elif free_all and kind_rank in (0, 1, 2):
-                tier = 1  # secondary conflict-free channel (open diagonal, or straight strip if diag blocked)
+                tier = 1  # secondary conflict-free channel
+            elif extra_long and is_round_container and is_centered and all_pts:
+                # For a bottle nearly as long as a round box diameter, keep its geometric center
+                # at box center (maximized chord) ahead of off-center corner strips even when
+                # smaller items already occupy perimeter quadrants.
+                tier = 2
             elif free_regular and kind_rank == 3:
                 tier = 2  # pen-only parallel sub-lane (strictly clear of regular items)
             elif free_regular:
@@ -1122,6 +1176,18 @@ def enrich_item_with_graspgen(
                 if adapted:
                     break
         else:
+            eff_len = _item_effective_length_m(item)
+            is_lying_cyl = (
+                item.height_m < 0.10
+                and item.width_minor_m <= 0.075
+                and eff_len >= 1.9 * max(1e-3, item.width_minor_m)
+            )
+            max_pad_eff = (
+                min(max_pad_z, item.table_z_m + max(0.024, 0.58 * item.width_minor_m))
+                if is_lying_cyl
+                else max_pad_z
+            )
+            max_xy_off = min(0.024, max(0.018, 0.22 * eff_len))
             adapted = convert_graspgen_to_litegrip(
                 gg_resp.grasps_cam,
                 gg_resp.confidences,
@@ -1132,11 +1198,12 @@ def enrich_item_with_graspgen(
                 max_tilt_deg=float(graspgen_max_tilt_deg),
                 min_confidence=float(graspgen_min_confidence),
                 expected_center_xy=(cx, cy),
-                max_xy_offset_m=min(0.038, max(0.022, 0.40 * item.width_major_m)),
+                max_xy_offset_m=max_xy_off,
                 object_points_ref=pts_base_obj,
                 max_jaw_width_m=0.076,
                 clamp_pad_z_min_m=min_pad_z,
-                clamp_pad_z_max_m=max_pad_z,
+                clamp_pad_z_max_m=max_pad_eff,
+                center_weight=0.55 if eff_len >= 0.11 else 0.25,
                 max_candidates=12,
             )
 
@@ -1856,6 +1923,34 @@ def detect_items_and_boxes_rgbd_with_stats(
         minor_axis = vt[1] if span0 >= span1 else vt[0]
         jaw_yaw = float(np.arctan2(minor_axis[1], minor_axis[0]))
 
+        full_center_xy: tuple[float, float] | None = None
+        full_length_m: float | None = None
+        full_axis_yaw_rad: float | None = None
+        if 0.032 <= eff_h < 0.125 and len(i_pts) >= 40:
+            # Capture full tip-to-tip extent (including low pump nozzles/collars excluded from top_pts)
+            # so drop centering places both ends cleanly inside the box.
+            xy_full = i_pts[:, :2]
+            mean_full = np.mean(xy_full, axis=0)
+            _, _, vt_f = np.linalg.svd(xy_full - mean_full, full_matrices=False)
+            proj_f = (xy_full - mean_full) @ vt_f.T
+            f_span0 = float(np.percentile(proj_f[:, 0], 98) - np.percentile(proj_f[:, 0], 2))
+            f_span1 = float(np.percentile(proj_f[:, 1], 98) - np.percentile(proj_f[:, 1], 2))
+            if f_span0 >= f_span1:
+                maj_idx, min_idx = 0, 1
+                f_len = f_span0
+            else:
+                maj_idx, min_idx = 1, 0
+                f_len = f_span1
+            c_maj = 0.5 * (
+                float(np.percentile(proj_f[:, maj_idx], 2))
+                + float(np.percentile(proj_f[:, maj_idx], 98))
+            )
+            c_min = float(np.median(proj_f[:, min_idx]))
+            full_mid = mean_full + c_maj * vt_f[maj_idx] + c_min * vt_f[min_idx]
+            full_center_xy = (float(full_mid[0]), float(full_mid[1]))
+            full_length_m = float(max(major_w, f_len))
+            full_axis_yaw_rad = float(np.arctan2(vt_f[maj_idx, 1], vt_f[maj_idx, 0]))
+
         det_item = DetectedItem(
             center_base=np.array([cx, cy, local_z_tbl], dtype=np.float64),
             table_z_m=local_z_tbl,
@@ -1871,6 +1966,9 @@ def detect_items_and_boxes_rgbd_with_stats(
             target_box_key=target_bkey,
             mask_bool=m_valid.copy(),
             top_cap_xy=top_cap_xy,
+            full_center_xy=full_center_xy,
+            full_length_m=full_length_m,
+            full_axis_yaw_rad=full_axis_yaw_rad,
         )
         items.append(det_item)
 
@@ -2362,6 +2460,7 @@ class PickPlaceBoxController:
         is_thin = item.height_m < 0.032
         is_ultra_thin = item.height_m <= 0.016
         is_elongated = is_slender_thin_item(item)
+        long_lying = is_long_lying_for_box(item, box)
         is_tall = item.height_m >= 0.125
         if is_thin:
             # Flat pens/markers/discs (< 3.2 cm): scale gravity sag by horizontal reach so
@@ -2383,10 +2482,18 @@ class PickPlaceBoxController:
             z_pick = max(z_tbl + 0.065, item.top_z_m - 0.032) + sag_pick
             z_pre = max(z_pick + 0.105, item.top_z_m + 0.045 + sag_pick)
         else:
-            # Descend to ~40% of object height so full rubber pads engage the body cleanly
-            # while fingertips (15.8 mm below pad center) ALWAYS stay >= 6 mm above the surface.
+            # Descend to ~40% of object height (and cap at cylinder equator when stereo
+            # highlights inflate height_m on horizontal bottles) so rubber pads straddle
+            # the widest cross-section firmly.
             z_pick_min = z_tbl + 0.022
             z_pick_max = max(z_pick_min, item.top_z_m - 0.018)
+            eff_len = _item_effective_length_m(item)
+            if (
+                item.height_m < 0.10
+                and item.width_minor_m <= 0.075
+                and eff_len >= 1.9 * max(1e-3, item.width_minor_m)
+            ):
+                z_pick_max = min(z_pick_max, max(z_pick_min, z_tbl + 0.52 * item.width_minor_m))
             z_pick = float(np.clip(z_tbl + 0.40 * item.height_m, z_pick_min, z_pick_max)) + sag_pick
             z_pre = max(z_pick + 0.110, item.top_z_m + 0.055 + sag_pick)
         hang_below_pad = max(0.03, z_pick - z_tbl_cmd)
@@ -2401,7 +2508,7 @@ class PickPlaceBoxController:
         z_above_box = (
             max(effective_box_clear_z + max(0.095, hang_below_pad + 0.045), z_tbl + 0.190) + sag_drop
         )
-        drop_rim_pad = 0.035 if is_elongated else (0.030 if is_thin else 0.015)
+        drop_rim_pad = 0.035 if is_elongated else (0.030 if is_thin else (0.025 if long_lying else 0.015))
         z_drop = (
             max(float(box.rim_z_m) + drop_rim_pad, z_tbl + hang_below_pad + 0.025)
             + sag_drop
@@ -2611,6 +2718,81 @@ class PickPlaceBoxController:
                 f"Drop box at ({bx:.3f}, {by:.3f}, rim={box.rim_z_m:.3f}) is out of safe LiteArm reach."
             )
 
+        # If a long lying bottle/object was grasped off-center from its full tip-to-tip
+        # geometric midpoint (e.g. thick cylinder body vs low spray nozzle), shift the drop
+        # target along the held long axis at drop so both ends land centered inside the box.
+        eff_len_drop = _item_effective_length_m(item)
+        if not is_tall and (long_lying or eff_len_drop >= 0.12):
+            fk_pick = self.safety.fk_pad_tcp(q_pick)
+            fk_drop = self.safety.fk_pad_tcp(q_drop)
+            geom_mid = (
+                np.asarray(item.full_center_xy, dtype=np.float64)
+                if item.full_center_xy is not None
+                else np.asarray(item.center_base[:2], dtype=np.float64)
+            )
+            delta_pick = geom_mid - fk_pick[:2, 3]
+            ax_yaw = (
+                float(item.full_axis_yaw_rad)
+                if item.full_axis_yaw_rad is not None
+                else float(item.grasp_yaw_rad + 0.5 * np.pi)
+            )
+            axis_pick = np.array([np.cos(ax_yaw), np.sin(ax_yaw)], dtype=np.float64)
+            s_along = float(np.dot(delta_pick, axis_pick))
+            if 0.008 <= abs(s_along) <= 0.075:
+                jp = fk_pick[:2, 1]
+                jd = fk_drop[:2, 1]
+                np_norm = float(np.linalg.norm(jp))
+                nd_norm = float(np.linalg.norm(jd))
+                if np_norm > 1e-4 and nd_norm > 1e-4:
+                    jp /= np_norm
+                    jd /= nd_norm
+                    cos_r = float(np.clip(np.dot(jp, jd), -1.0, 1.0))
+                    sin_r = float(jp[0] * jd[1] - jp[1] * jd[0])
+                    axis_drop = np.array(
+                        [
+                            cos_r * axis_pick[0] - sin_r * axis_pick[1],
+                            sin_r * axis_pick[0] + cos_r * axis_pick[1],
+                        ],
+                        dtype=np.float64,
+                    )
+                    tx_c = drop_xy[0] - s_along * float(axis_drop[0])
+                    ty_c = drop_xy[1] - s_along * float(axis_drop[1])
+                    # Keep compensated gripper XY safely inside box walls (40% of shorter span)
+                    max_r = 0.40 * min(float(box.span_xy_m[0]), float(box.span_xy_m[1]))
+                    off_c = np.hypot(tx_c - bx, ty_c - by)
+                    if off_c > max_r and off_c > 1e-6:
+                        scale_r = max_r / off_c
+                        tx_c = bx + (tx_c - bx) * scale_r
+                        ty_c = by + (ty_c - by) * scale_r
+                    pref_yaw_c = yaw_locked if chosen_slot.yaw_rad is None else float(chosen_slot.yaw_rad)
+                    try:
+                        q_ab_c = self._solve_topdown_reach(
+                            np.array([tx_c, ty_c, z_above_box]),
+                            preferred_yaw_rad=pref_yaw_c,
+                            q_seed=q_above_box,
+                            tilt_candidates_deg=(15.0, 25.0, 35.0),
+                            symmetric_yaw=not chosen_slot.strict_yaw,
+                        )
+                        q_dr_c = self._solve_topdown_reach(
+                            np.array([tx_c, ty_c, z_drop]),
+                            preferred_yaw_rad=pref_yaw_c,
+                            q_seed=q_drop,
+                            tilt_candidates_deg=(15.0, 25.0, 35.0),
+                            symmetric_yaw=not chosen_slot.strict_yaw,
+                        )
+                        if (
+                            self.safety.check_path_safe(q_lift, q_ab_c, steps=16, gripper_norm=grip_norm_closed) is None
+                            and self.safety.check_path_safe(q_ab_c, q_dr_c, steps=16, gripper_norm=grip_norm_closed) is None
+                            and self._check_platform_clearance(
+                                q_ab_c, q_dr_c, z_tbl, steps=16, min_clearance_m=0.004, gravity_sag_z_m=self.gravity_sag_z_m
+                            )
+                            is None
+                        ):
+                            q_above_box, q_drop = q_ab_c, q_dr_c
+                            drop_xy = (float(tx_c), float(ty_c))
+                    except RuntimeError:
+                        pass
+
         # Skip redundant `q_unfold` when starting from an elevated pose (e.g. q_post or OBSERVE_POSE_Q)
         # and the direct path `q_s -> q_pre` is already collision- and platform-clear.
         is_elevated_start = (
@@ -2706,7 +2888,7 @@ class PickPlaceBoxController:
                 soft_target_force_n = 4.5
                 soft_min_contact_force_n = 2.4
                 soft_max_indent_mm = min(12.0, 0.25 * width_mm)
-            elif gg_sol is not None and item.width_minor_m >= 0.032:
+            elif gg_sol is not None and item.width_minor_m >= 0.032 and not _is_rigid_item(item):
                 soft_close_start_norm = float(
                     np.clip((0.52 * width_mm) / GRIPPER_WORK_STROKE_MM, 0.15, 0.60)
                 )
