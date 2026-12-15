@@ -6,14 +6,14 @@
   "depth_scale": 9.999999747378752e-05,
   "K": [
     [
-      656.5455322265625,
+      656.55,
       0.0,
-      628.7781372070312
+      628.78
     ],
     [
       0.0,
-      654.9239501953125,
-      361.0375671386719
+      654.92,
+      361.04
     ],
     [
       0.0,
@@ -22,35 +22,35 @@
     ]
   ],
   "dist_coeffs": [
-    -0.050248537212610245,
-    0.060200490057468414,
-    -0.00035040374496020377,
-    -0.00012949627125635743,
-    -0.02068926952779293
+    -0.050249,
+    0.0602,
+    -0.00035,
+    -0.000129,
+    -0.020689
   ],
   "distortion_model": "inverse_brown_conrady",
   "extrinsics_calibrated": true,
   "R_base_cam": [
     [
-      -0.4769151629960846,
-      0.8707469658945657,
-      -0.11979836680784081
+      0.9991741518712355,
+      -0.03296264223799348,
+      -0.023758755209122018
     ],
     [
-      0.8784778631213325,
-      0.4766747848158102,
-      -0.03252373789369461
+      -0.031767582485490393,
+      -0.9982917831078995,
+      0.0490340339180615
     ],
     [
-      0.02878491462892832,
-      -0.12075127703759095,
-      -0.9922653666149978
+      -0.02533446141966524,
+      -0.048238781037046166,
+      -0.9985144891630944
     ]
   ],
   "p_base_cam": [
-    -0.20685878164837543,
-    0.31346738901885646,
-    0.6717944857362541
+    0.11128966107915943,
+    0.2730437163832122,
+    0.7027080608326816
   ],
   "offset_m": [
     0.0,
@@ -58,31 +58,21 @@
     0.0
   ],
   "xy_correction": null,
-  "depth_z_bias_m": 0.0,
+  "depth_z_bias_m": 0.016,
   "tcp_offset": 0.1626,
   "configured_at": "2026-11-27 09:46:46",
-  "note": "Fresh camera profile initialized without extrinsics. Do NOT reuse legacy D435i calibration; run hand-eye calibration after connecting LiteArm.",
-  "reproj_px": 3.4829388635965692,
-  "handeye_studio_source": "/home/hzh/Code/yam_conveyor_sorting/hardware_config/handeye_eye_to_hand_TSAI_20261127_175137.json",
-  "handeye_studio_method": "TSAI",
+  "handeye_studio_source": "/home/hzh/Code/yam_conveyor_sorting/hardware_config/handeye_eye_to_hand_HORAUD_20261210_142502.json",
+  "handeye_studio_method": "HORAUD",
   "handeye_studio_metrics": {
-    "median_translation_mm": 3.4829388635965692,
-    "median_rotation_deg": 0.589709266330477,
-    "max_translation_mm": 7.268634447050395,
-    "max_rotation_deg": 1.2490587190917846,
-    "constant_frame_spread_mm": 11.524979829199474,
-    "constant_frame_spread_deg": 1.7729642925677165
+    "median_translation_mm": 2.580870068686571,
+    "median_rotation_deg": 0.5582388936042663,
+    "max_translation_mm": 3.6699993214242745,
+    "max_rotation_deg": 1.0534346939313624,
+    "constant_frame_spread_mm": 9.96722725506975,
+    "constant_frame_spread_deg": 1.5948193670360655
   },
   "distortion_refinement": {
     "refined_with_distortion": false
   },
-  "finished": "2026-11-27T17:51:37+08:00",
-  "sdk_intrinsic_compensation": {
-    "z_bar_m": 0.45,
-    "dc_cam_m": [
-      0.0,
-      -0.01178427743538241,
-      0.030588025380083983
-    ]
-  }
+  "finished": "2026-12-10T14:25:02+08:00"
 }

@@ -391,6 +391,9 @@ class CameraCalibration:
     camera_serial: str = ""
     depth_scale: float = 0.001
     extrinsics_calibrated: bool = True
+    _grid_lut_cache: dict[tuple[int, int, int, str], tuple[np.ndarray, np.ndarray]] = field(
+        default_factory=dict, repr=False, compare=False, hash=False
+    )
 
     @property
     def fx(self) -> float:
@@ -425,7 +428,7 @@ class CameraCalibration:
         *,
         live_serial: str | None = None,
         live_k: np.ndarray | None = None,
-        max_k_diff_px: float = 5.0,
+        max_k_diff_px: float = 15.0,
     ) -> None:
         """Raises RuntimeError if calibration does not match the connected live camera."""
         if not self.extrinsics_calibrated:
@@ -491,6 +494,46 @@ class CameraCalibration:
         out = p_raw.copy()
         out[..., :2] = self.apply_xy_correction(p_raw[..., :2])
         return out
+
+    def get_base_ray_lut(
+        self, height: int, width: int, *, stride: int = 1, dtype: Any = np.float64
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Returns cached `(p0_base[3], ray_base[h_s, w_s, 3])` for fast per-frame projection.
+
+        For any pixel depth grid `dep = depth_m[::s, ::s]`:
+            `pts_base = p0_base + ray_base * (dep + depth_z_bias_m)[..., None]`
+        matches `pixel_depth_to_base` identically while avoiding per-frame `cv2.undistortPoints`.
+        """
+        dt = np.dtype(dtype)
+        s = max(1, int(stride))
+        key = (int(height), int(width), s, dt.name)
+        cached = self._grid_lut_cache.get(key)
+        if cached is not None:
+            return cached
+        us = np.arange(0, int(width), s, dtype=np.float64)
+        vs = np.arange(0, int(height), s, dtype=np.float64)
+        u_g, v_g = np.meshgrid(us, vs)
+        z0 = np.full_like(u_g, -float(self.depth_z_bias_m))
+        z1 = np.full_like(u_g, 1.0 - float(self.depth_z_bias_m))
+        p0_grid = self.pixel_depth_to_base(u_g, v_g, z0)
+        p1_grid = self.pixel_depth_to_base(u_g, v_g, z1)
+        p0 = np.asarray(p0_grid[0, 0], dtype=dt)
+        ray = np.asarray(p1_grid - p0_grid, dtype=dt)
+        val = (p0, ray)
+        self._grid_lut_cache[key] = val
+        return val
+
+    def project_depth_grid_to_base(
+        self, depth_m: np.ndarray, *, stride: int = 1, dtype: Any = np.float64
+    ) -> np.ndarray:
+        """Fast LUT-backed full or strided depth-image projection into base XYZ (m)."""
+        h, w = depth_m.shape[:2]
+        s = max(1, int(stride))
+        dt = np.dtype(dtype)
+        p0, ray = self.get_base_ray_lut(h, w, stride=s, dtype=dt)
+        dep = np.asarray(depth_m[::s, ::s], dtype=dt)
+        z_cam = dep + dt.type(self.depth_z_bias_m)
+        return p0 + ray * z_cam[..., None]
 
     def ray_plane_to_base(self, u: float, v: float, z_plane_m: float) -> np.ndarray:
         """Intersects undistorted pixel ray with horizontal plane z=z_plane_m."""

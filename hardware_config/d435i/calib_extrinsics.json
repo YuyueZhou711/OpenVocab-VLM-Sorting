@@ -1,0 +1,80 @@
+{
+  "camera_model": "RealSense D435I",
+  "camera_serial": "406122071187",
+  "image_width": 1280,
+  "image_height": 720,
+  "depth_scale": 0.0010000000474974513,
+  "K": [
+    [
+      900.54,
+      0.0,
+      648.21
+    ],
+    [
+      0.0,
+      900.18,
+      386.67
+    ],
+    [
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "dist_coeffs": [
+    0.144956,
+    -0.300132,
+    0.001524,
+    1.9e-05,
+    0.0
+  ],
+  "distortion_model": "inverse_brown_conrady",
+  "extrinsics_calibrated": true,
+  "R_base_cam": [
+    [
+      0.4428049275319404,
+      -0.8943269830914707,
+      -0.06405500345750295
+    ],
+    [
+      -0.8961990472260866,
+      -0.4436507477800452,
+      -0.0011321418909414965
+    ],
+    [
+      -0.027405545141217357,
+      0.057907351076652167,
+      -0.9979457273753907
+    ]
+  ],
+  "p_base_cam": [
+    -0.13170473471753094,
+    0.23969620300454736,
+    0.7010442125711547
+  ],
+  "offset_m": [
+    -0.00501,
+    0.00307,
+    0.0
+  ],
+  "xy_correction": null,
+  "depth_z_bias_m": 0.0,
+  "tcp_offset": 0.1626,
+  "reproj_px": 2.11,
+  "handeye_studio_source": "/home/hzh/Code/yam_conveyor_sorting/hardware_config/handeye_eye_to_hand_TSAI_20261208_161723.json",
+  "handeye_studio_method": "TSAI",
+  "handeye_studio_metrics": {
+    "median_translation_mm": 2.99375596909936,
+    "median_rotation_deg": 0.632883037901951,
+    "max_translation_mm": 4.62844086336782,
+    "max_rotation_deg": 1.4207026303965633,
+    "constant_frame_spread_mm": 14.226885809411394,
+    "constant_frame_spread_deg": 1.7720882629762196
+  },
+  "distortion_refinement": {
+    "refined_with_distortion": false
+  },
+  "finished": "2026-12-08T16:17:23+08:00",
+  "note_live_cal": "7-inlier pure-XY refinement on 1617 HandEye Studio (dxy=[-5.01, +3.07] mm, dtcp=-0.14 mm, reproj=2.11 px)",
+  "refined_at": "2026-12-09 09:20:41"
+}

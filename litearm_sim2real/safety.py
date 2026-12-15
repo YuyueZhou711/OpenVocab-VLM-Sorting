@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import threading
 from typing import Sequence
 
 import cv2
@@ -81,6 +82,33 @@ class SafetyViolation:
     limit: float
 
 
+# Radial gravity-sag scaling under fixed joint PD gains (ARM_FOLLOW_KP):
+# near base (r <= 0.16 m) cantilever moment is small (~25% of full sag), ramping
+# linearly to 100% of full sag at extended reach (r >= 0.46 m).
+GRAVITY_SAG_R_NEAR_M = 0.16
+GRAVITY_SAG_R_FAR_M = 0.46
+GRAVITY_SAG_MIN_SCALE = 0.25
+
+
+def effective_gravity_sag_z(
+    xy: Sequence[float] | np.ndarray,
+    full_sag_z_m: float,
+    *,
+    r_near_m: float = GRAVITY_SAG_R_NEAR_M,
+    r_far_m: float = GRAVITY_SAG_R_FAR_M,
+    min_scale: float = GRAVITY_SAG_MIN_SCALE,
+) -> float:
+    """Computes reach-dependent downward tip gravity sag compensation (m)."""
+    full = max(0.0, float(full_sag_z_m))
+    if full <= 0.0:
+        return 0.0
+    r = float(np.hypot(float(xy[0]), float(xy[1])))
+    span = max(1e-6, float(r_far_m) - float(r_near_m))
+    frac = float(np.clip((r - float(r_near_m)) / span, 0.0, 1.0))
+    scale = float(min_scale) + (1.0 - float(min_scale)) * frac
+    return full * scale
+
+
 class LiteArmSafetyAndIk:
     """Exact FK, hardware safety plane guards, and 7-DoF SE(3) IK for LiteArm SE."""
 
@@ -94,6 +122,7 @@ class LiteArmSafetyAndIk:
         tip_table_margin_m: float = TABLE_TIP_MARGIN_M,
         pad_tcp_offset_z_m: float = PAD_TCP_OFFSET_Z_M,
         tip_tcp_offset_z_m: float = TIP_TCP_OFFSET_Z_M,
+        gravity_sag_z_m: float = 0.0,
     ) -> None:
         spec = build_calibrated_litearm_spec(
             pad_tcp_offset_z_m=pad_tcp_offset_z_m,
@@ -101,12 +130,15 @@ class LiteArmSafetyAndIk:
         )
         self.model = spec.compile()
         self.data = mujoco.MjData(self.model)
+        self._mask_data = mujoco.MjData(self.model)
+        self._mask_lock = threading.Lock()
 
         self.mount_plane = mount_plane
         self.table_z_m = float(table_z_m)
         self.mount_margin_m = float(mount_margin_m)
         self.link_table_margin_m = float(link_table_margin_m)
         self.tip_table_margin_m = float(tip_table_margin_m)
+        self.gravity_sag_z_m = max(0.0, float(gravity_sag_z_m))
 
         self.arm_jids = [self.model.joint(j).id for j in ARM_JOINTS]
         self.arm_qpos_adr = self.model.jnt_qposadr[self.arm_jids].copy()
@@ -214,12 +246,38 @@ class LiteArmSafetyAndIk:
             ],
             dtype=np.float64,
         )
-        min_tip_z = float(np.min(tip_pts[:, 2]))
-        req_tip_z = self.table_z_m + (self.tip_table_margin_m if allow_near_table_tip else self.link_table_margin_m)
-        if min_tip_z < req_tip_z:
-            return SafetyViolation("tip_table_clearance", min_tip_z, req_tip_z)
+        margin = self.tip_table_margin_m if allow_near_table_tip else self.link_table_margin_m
+        if self.gravity_sag_z_m > 0.0:
+            r_pts = np.hypot(tip_pts[:, 0], tip_pts[:, 1])
+            span = max(1e-6, GRAVITY_SAG_R_FAR_M - GRAVITY_SAG_R_NEAR_M)
+            frac = np.clip((r_pts - GRAVITY_SAG_R_NEAR_M) / span, 0.0, 1.0)
+            sag_pts = self.gravity_sag_z_m * (
+                GRAVITY_SAG_MIN_SCALE + (1.0 - GRAVITY_SAG_MIN_SCALE) * frac
+            )
+            req_pts = self.table_z_m + sag_pts + margin
+            clearances = tip_pts[:, 2] - req_pts
+            worst = int(np.argmin(clearances))
+            if float(clearances[worst]) < 0.0:
+                return SafetyViolation(
+                    "tip_table_clearance", float(tip_pts[worst, 2]), float(req_pts[worst])
+                )
+        else:
+            min_tip_z = float(np.min(tip_pts[:, 2]))
+            req_tip_z = self.table_z_m + margin
+            if min_tip_z < req_tip_z:
+                return SafetyViolation("tip_table_clearance", min_tip_z, req_tip_z)
 
         return None
+
+    def min_allowed_tip_z(
+        self,
+        xy: Sequence[float] | np.ndarray,
+        *,
+        allow_near_table_tip: bool = True,
+    ) -> float:
+        """Returns the hard minimum allowed commanded fingertip Z at base-frame XY."""
+        margin = self.tip_table_margin_m if allow_near_table_tip else self.link_table_margin_m
+        return self.table_z_m + effective_gravity_sag_z(xy, self.gravity_sag_z_m) + margin
 
     def check_path_safe(
         self,
@@ -334,27 +392,59 @@ class LiteArmSafetyAndIk:
         img_h: int,
         radius_pad_m: float = 0.032,
     ) -> np.ndarray:
-        """Projects robot links & fingers into calibrated camera image for self-masking."""
-        self._set_q(q_arm, gripper_norm=gripper_norm)
-        mujoco.mj_kinematics(self.model, self.data)
+        """Projects robot links & fingers into calibrated camera image for self-masking.
+
+        Uses a dedicated lock-protected `MjData` buffer so background perception threads
+        can generate masks concurrently while the main thread runs IK/safety checks.
+        """
+        q_arr = np.asarray(q_arm, dtype=np.float64)[:7]
+        slide = float(np.clip(gripper_norm, 0.0, 1.0)) * 0.0425
 
         pts = []
         radii = []
-        for b_id in self.arm_body_ids:
-            bname = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_BODY, b_id) or ""
-            p_w = self.data.xpos[b_id].copy()
-            par_id = int(self.model.body_parentid[b_id])
-            rad = (0.055 if any(t in bname for t in ("gripper", "ee_link", "tcp")) else 0.048) + radius_pad_m
-            pts.append(p_w)
-            radii.append(rad)
-            if par_id > 0:
-                p_par = self.data.xpos[par_id].copy()
-                for alpha in (0.25, 0.5, 0.75):
-                    pts.append((1.0 - alpha) * p_par + alpha * p_w)
-                    radii.append(rad)
-        for s_id in (self.pad_site_id, self.tip_site_id):
-            pts.append(self.data.site_xpos[s_id].copy())
-            radii.append(0.055 + radius_pad_m)
+        with self._mask_lock:
+            mdata = self._mask_data
+            mdata.qpos[:] = self.model.qpos0
+            mdata.qpos[self.arm_qpos_adr] = q_arr
+            mdata.qpos[self.grip_r_adr] = slide
+            mdata.qpos[self.grip_l_adr] = slide
+            mujoco.mj_kinematics(self.model, mdata)
+
+            # Project actual physical arm links & gripper base (skip empty-air virtual TCP frames
+            # and slider bodies, which are projected accurately as two slim fingers below).
+            skip_names = {"tcp_link", "grasp_tcp", "gripper_slider_link1", "gripper_slider_link2"}
+            for b_id in self.arm_body_ids:
+                bname = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_BODY, b_id) or ""
+                if bname in skip_names:
+                    continue
+                p_w = mdata.xpos[b_id].copy()
+                par_id = int(self.model.body_parentid[b_id])
+                if bname == "camera_link":
+                    rad = 0.022 + radius_pad_m
+                elif bname == "gripper_base":
+                    rad = 0.044 + radius_pad_m
+                else:
+                    rad = 0.042 + radius_pad_m
+                pts.append(p_w)
+                radii.append(rad)
+                if par_id > 0:
+                    par_name = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_BODY, par_id) or ""
+                    if par_name not in skip_names:
+                        p_par = mdata.xpos[par_id].copy()
+                        for alpha in (0.25, 0.5, 0.75):
+                            pts.append((1.0 - alpha) * p_par + alpha * p_w)
+                            radii.append(rad)
+
+            # Project the two actual slim gripper fingers along ee_link +Z at y = +/-(slide + 0.008)
+            # instead of drawing a huge solid ball over the empty space between open jaws.
+            r_ee = mdata.xmat[self.ee_body_id].reshape(3, 3).copy()
+            p_ee = mdata.xpos[self.ee_body_id].copy()
+            finger_y = slide + 0.008
+            finger_rad = 0.014 + radius_pad_m
+            for sgn in (-1.0, 1.0):
+                for z_f in (0.078, 0.105, 0.132, 0.156, TIP_TCP_OFFSET_Z_M):
+                    pts.append(p_ee + r_ee @ np.array([0.0, sgn * finger_y, z_f], dtype=np.float64))
+                    radii.append(finger_rad)
 
         pts_arr = np.asarray(pts, dtype=np.float64)
         uv = t_cam_base_fn(pts_arr)  # Base->pixel projection with calibration scale

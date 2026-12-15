@@ -471,7 +471,7 @@ class QwenVLMRemoteClient:
         user_instruction: str | None = None,
         box_history: Mapping[str, Sequence[str]] | None = None,
         object_hints: Mapping[int, str] | None = None,
-        tile_size: int = 224,
+        tile_size: int | None = None,
         max_tokens: int | None = None,
         enable_thinking: bool = False,
     ) -> VLMBatchResult:
@@ -487,7 +487,12 @@ class QwenVLMRemoteClient:
                 box_themes={},
             )
 
-        montage_rgb = build_som_crop_grid(rgb, objects, tile_size=tile_size)
+        if tile_size is None:
+            n_obj = len(objects)
+            eff_tile_size = 224 if n_obj <= 1 else (196 if n_obj <= 3 else 168)
+        else:
+            eff_tile_size = int(tile_size)
+        montage_rgb = build_som_crop_grid(rgb, objects, tile_size=eff_tile_size)
         img_b64 = _encode_rgb_jpeg_b64(montage_rgb, quality=92)
         expected_ids = [int(o[0]) for o in objects]
         box_lines = "\n".join(f"- {k}: {desc}" for k, desc in available_boxes.items())

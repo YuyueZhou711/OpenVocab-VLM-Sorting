@@ -397,6 +397,7 @@ def backproject_masked_points(
     max_depth_m: float = 2.5,
     max_points: int = 2048,
     seed: int = 42,
+    depth_z_bias_m: float = 0.0,
 ) -> np.ndarray:
     """Back-projects valid masked depth pixels into OpenCV camera-frame (N, 3) float32 points."""
     dep = np.asarray(depth_m, dtype=np.float32)
@@ -420,7 +421,7 @@ def backproject_masked_points(
 
     fx, fy = float(k_mat[0, 0]), float(k_mat[1, 1])
     cx, cy = float(k_mat[0, 2]), float(k_mat[1, 2])
-    z = dep[ys, xs]
+    z = dep[ys, xs] + np.float32(depth_z_bias_m)
     x = (xs.astype(np.float32) - cx) * z / fx
     y = (ys.astype(np.float32) - cy) * z / fy
     return np.stack([x, y, z], axis=-1).astype(np.float32)
