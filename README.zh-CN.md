@@ -1,8 +1,8 @@
 <div align="center">
 
-# Conveyor Sorting · 开放词汇 Sim-to-Real 智能分拣系统
+# OpenVocab VLM Sorting · VLM 驱动的开放词汇自主分拣系统
 
-**LiteArm SE + LiteGrip（真机）与 I2RT YAM Pro（仿真）多箱 / 多格自主视觉分拣**  
+**基于 LiteArm SE + LiteGrip 的多箱 / 多格自主视觉分拣（仿真与真机）**  
 **100% 本地 Jetson Thor 边缘感知栈（`SAM 3` + `Qwen3.5-9B` + `GraspGen 6-DoF`）· 基于 MuJoCo 与 Antigravity Robotics Plugin 构建**
 
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/) [![MuJoCo](https://img.shields.io/badge/Sim-MuJoCo-00599C)](https://mujoco.org/) [![Jetson Thor](https://img.shields.io/badge/Edge-Jetson%20Thor-76B900?logo=nvidia&logoColor=white)](thor_vlm_graspgen_server/README.md) [![Antigravity Robotics](https://img.shields.io/badge/Plugin-Robotics-4285F4)](https://github.com/google-deepmind/robotics-antigravity-plugin)
@@ -15,13 +15,32 @@
 
 ## 项目简介
 
-本项目面向桌面多物体与传送带分拣场景，提供从 **MuJoCo 物理仿真** 到 **真机端到端闭环抓取** 的完整解决方案（真机基于 **LiteArm SE 7-DoF 机械臂 + LiteGrip 80 mm 柔顺夹爪 + Intel RealSense D405 / D435i**，仿真同时支持 **LiteArm** 与 **I2RT YAM Pro**）。
+本项目实现了一套端到端的 **VLM 驱动开放词汇自主分拣系统**，打通 **MuJoCo 物理仿真** 与 **真机闭环抓取**；仿真与真机均基于 **LiteArm SE（7-DoF 机械臂）+ LiteGrip（80 mm 柔顺夹爪）+ Intel RealSense D405 / D435i**。
 
-真机运行时 **0.000 s 依赖云端 VLM**：目标分割（`SAM 3`）、开放词汇语义路由（`Qwen3.5-9B`）、RGB-D 相机流（`RealSense`）与 6-DoF 抓取姿态生成（`GraspGen`）全部本地部署于 **Jetson Thor**，并配合后台异步场景监听线程实现**边抓边识、中途加物自动衔接**。
+真机运行时 **0.000 s 依赖云端 VLM**：开放词汇目标分割（`SAM 3`）、语义推理与容器路由（`Qwen3.5-9B`）、RGB-D 相机流（`RealSense`）与 6-DoF 抓取姿态生成（`GraspGen`）全部本地部署于 **Jetson Thor**，并配合后台异步场景监听线程实现**边抓边识、中途加物自动衔接**。
 
 ---
 
 ## 演示展示
+
+### 真机第三视角与 MuJoCo 仿真
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <strong>真机双箱分拣实拍（第三视角）</strong><br />
+      <sub>LiteArm SE + LiteGrip 桌面多物体分拣</sub><br /><br />
+      <img src="outputs/previews/litearm_sorting_demo.gif" alt="LiteArm 真机侧拍演示" height="320" /><br />
+      <a href="outputs/litearm_sorting_demo.mp4">▶ 查看完整视频 (41s)</a>
+    </td>
+    <td align="center" width="50%">
+      <strong>MuJoCo 传送带多物体仿真分拣</strong><br />
+      <sub>LiteArm SE + LiteGrip 仿真分拣投入四色料盒</sub><br /><br />
+      <img src="outputs/previews/sim_conveyor_sorting.gif" alt="MuJoCo 传送带仿真演示" width="420" /><br />
+      <a href="outputs/sim_conveyor_sorting.mp4">▶ 查看完整 720p 视频 (19s)</a>
+    </td>
+  </tr>
+</table>
 
 ### 真机开放词汇分拣实录（头视角 D405）
 
@@ -52,25 +71,6 @@
       <sub>偏心长物重心补偿，稳定居中放入圆形礼盒</sub><br /><br />
       <img src="outputs/previews/cosmetics_boxing.gif" alt="化妆品入盒演示" width="420" /><br />
       <a href="outputs/sorting/headcamera/化妆品收纳.mp4">▶ 查看完整 720p 原视频 (23s)</a>
-    </td>
-  </tr>
-</table>
-
-### 真机第三视角与 MuJoCo 传送带仿真
-
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <strong>真机双箱分拣实拍（第三视角）</strong><br />
-      <sub>LiteArm SE + LiteGrip 桌面多物体分拣</sub><br /><br />
-      <img src="outputs/previews/litearm_sorting_demo.gif" alt="LiteArm 真机侧拍演示" height="320" /><br />
-      <a href="outputs/litearm_sorting_demo.mp4">▶ 查看完整视频 (41s)</a>
-    </td>
-    <td align="center" width="50%">
-      <strong>MuJoCo 传送带多物体仿真分拣</strong><br />
-      <sub>动态传送带多类别物品抓取并投入四色料盒</sub><br /><br />
-      <img src="outputs/previews/sim_conveyor_sorting.gif" alt="MuJoCo 传送带仿真演示" width="420" /><br />
-      <a href="outputs/sim_conveyor_sorting.mp4">▶ 查看完整 720p 视频 (19s)</a>
     </td>
   </tr>
 </table>
@@ -138,13 +138,9 @@ flowchart LR
 ```bash
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -r requirements.txt
-
-# 可选：I2RT YAM Pro 仿真环境（额外包含 i2rt 与 Mink）
-uv venv --python 3.12 .venv-yam
-uv pip install --python .venv-yam/bin/python -r requirements-yam.txt
 ```
 
-> **Antigravity Robotics Plugin**：控制器默认从 `~/.gemini/config/plugins/robotics` 加载 `rgb-object-localization` 与 `i2rt-yam-ik` 等 Skill 脚本；若使用其他本地路径，请设置环境变量 `ROBOTICS_PLUGIN_DIR` 指向 [robotics-antigravity-plugin](https://github.com/google-deepmind/robotics-antigravity-plugin)。
+> **Antigravity Robotics Plugin**：控制器默认从 `~/.gemini/config/plugins/robotics` 加载 `rgb-object-localization` 等 Skill 脚本；若使用其他本地路径，请设置环境变量 `ROBOTICS_PLUGIN_DIR` 指向 [robotics-antigravity-plugin](https://github.com/google-deepmind/robotics-antigravity-plugin)。
 
 若本地缺少 `assets/litearm/` 模型包，可从本地导出包恢复并校验：
 
@@ -207,12 +203,11 @@ MUJOCO_GL=egl .venv/bin/python -m conveyor_sorting.cli.sort_items_boxes_live \
 ### 4. MuJoCo 仿真、Studio 与单元测试
 
 ```bash
-# LiteArm 与 YAM 仿真评估及可视化
+# LiteArm 仿真评估与交互可视化
 .venv/bin/python -m conveyor_sorting.cli.stage_verify_litearm --stage all
 .venv/bin/python -m conveyor_sorting.cli.eval_litearm
 .venv/bin/python -m conveyor_sorting.cli.viewer_litearm --demo
 .venv/bin/python -m conveyor_sorting.cli.viewer_litearm --multi-item --seed 42
-MUJOCO_GL=egl .venv-yam/bin/python -m conveyor_sorting.cli.eval_yam
 
 # GraspGen / SAM 3 / 翻杯 Sim-to-Real 与 MuJoCo Studio
 .venv/bin/python -m conveyor_sorting.cli.verify_graspgen_conveyor
@@ -233,9 +228,9 @@ MUJOCO_GL=egl .venv/bin/python -m pytest -v \
 
 | 目录 | 说明 |
 | --- | --- |
-| [`conveyor_sorting/perception/`](conveyor_sorting/perception/) | `BackgroundSceneAnalyzer` 与 `SharedWorldState`（`async_scene_analyzer.py`）、`QwenVLMRemoteClient`、`GraspGenRemoteClient`、`SAM3RemoteClient` 及 RGB 传送带跟踪。 |
-| [`conveyor_sorting/control/`](conveyor_sorting/control/) | LiteArm / YAM 饼干控制器、`LiteArmIk` 与多物品分拣控制器。 |
-| [`conveyor_sorting/simulation/`](conveyor_sorting/simulation/) | MuJoCo 饼干与多物品传送带场景构建、程序化资产与分拣区。 |
+| [`conveyor_sorting/perception/`](conveyor_sorting/perception/) | `BackgroundSceneAnalyzer` 与 `SharedWorldState`（`async_scene_analyzer.py`）、`QwenVLMRemoteClient`、`GraspGenRemoteClient`、`SAM3RemoteClient` 及 RGB 跟踪。 |
+| [`conveyor_sorting/control/`](conveyor_sorting/control/) | `LiteArmIk` 与 LiteArm 仿真分拣控制器。 |
+| [`conveyor_sorting/simulation/`](conveyor_sorting/simulation/) | MuJoCo 仿真场景构建、程序化资产与分拣区。 |
 | [`conveyor_sorting/cli/`](conveyor_sorting/cli/) | 真机分拣入口（`sort_items_boxes_live.py`）、手眼标定（`calibrate_handeye_live.py`）、交互查看与验证脚本。 |
 | [`litearm_sim2real/`](litearm_sim2real/) | `PickPlaceBoxController`、MuJoCo FK 安全围栏、真机/仿真设备适配（`real_devices.py`、`sim_devices.py`）、标定加载（`config_cal.py`）与翻杯任务。 |
 | [`thor_sam3_server/`](thor_sam3_server/) 与 [`thor_vlm_graspgen_server/`](thor_vlm_graspgen_server/) | Jetson Thor 边缘端服务：SAM 3（`:8765`）、RealSense RGB-D（`:8766`）、Qwen3.5-9B Docker（`:8767`）与 GraspGen 6-DoF Docker（`:8768`）。 |

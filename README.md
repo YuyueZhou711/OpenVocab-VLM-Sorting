@@ -1,8 +1,8 @@
 <div align="center">
 
-# Conveyor Sorting · Open-Vocabulary Sim-to-Real Manipulation
+# OpenVocab VLM Sorting · Autonomous Robotic Manipulation
 
-**Autonomous multi-box & multi-compartment sorting on LiteArm SE + LiteGrip (and I2RT YAM Pro in sim)**  
+**VLM-driven open-vocabulary multi-box & multi-compartment sorting on LiteArm SE + LiteGrip (Sim & Real)**  
 **100% local Jetson Thor edge stack (`SAM 3` + `Qwen3.5-9B` + `GraspGen 6-DoF`) · Built with MuJoCo & Antigravity Robotics Plugin**
 
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/) [![MuJoCo](https://img.shields.io/badge/Sim-MuJoCo-00599C)](https://mujoco.org/) [![Jetson Thor](https://img.shields.io/badge/Edge-Jetson%20Thor-76B900?logo=nvidia&logoColor=white)](thor_vlm_graspgen_server/README.md) [![Antigravity Robotics](https://img.shields.io/badge/Plugin-Robotics-4285F4)](https://github.com/google-deepmind/robotics-antigravity-plugin)
@@ -15,13 +15,32 @@ English | [简体中文](README.zh-CN.md)
 
 ## Overview
 
-This repository implements an end-to-end **open-vocabulary robotic sorting and conveyor manipulation** stack bridging **MuJoCo simulation** and **real-world hardware** (**LiteArm SE 7-DoF arm + LiteGrip 80 mm compliant gripper + RealSense D405 / D435i**).
+This repository implements an end-to-end **VLM-driven open-vocabulary autonomous robotic sorting system** bridging **MuJoCo simulation** and **real-world hardware**, built on **LiteArm SE (7-DoF arm) + LiteGrip (80 mm compliant gripper) + Intel RealSense D405 / D435i** across both simulation and hardware.
 
-At runtime on the real robot, **zero cloud VLM calls** are needed: segmentation (`SAM 3`), semantic routing (`Qwen3.5-9B`), RGB-D streaming (`RealSense`), and 6-DoF grasp generation (`GraspGen`) all run locally on **Jetson Thor**, paired with asynchronous background scene monitoring so the robot discovers and classifies newly placed items while executing picks.
+At runtime on the real robot, **zero cloud VLM calls** are needed: open-vocabulary segmentation (`SAM 3`), semantic routing & container reasoning (`Qwen3.5-9B`), RGB-D streaming (`RealSense`), and 6-DoF grasp generation (`GraspGen`) all run locally on **Jetson Thor**, paired with asynchronous background scene monitoring so the robot discovers and classifies newly placed items while executing picks.
 
 ---
 
 ## Demo Showcase
+
+### Side-View Real Hardware & MuJoCo Simulation
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <strong>Real-Robot Dual-Box Sorting (Side View)</strong><br />
+      <sub>LiteArm SE + LiteGrip sorting desktop items on workstation</sub><br /><br />
+      <img src="outputs/previews/litearm_sorting_demo.gif" alt="LiteArm Real Sorting Side View" height="320" /><br />
+      <a href="outputs/litearm_sorting_demo.mp4">▶ Full Video (41s)</a>
+    </td>
+    <td align="center" width="50%">
+      <strong>MuJoCo Conveyor Belt Multi-Item Simulation</strong><br />
+      <sub>LiteArm SE + LiteGrip sorting moving items into 4 bins</sub><br /><br />
+      <img src="outputs/previews/sim_conveyor_sorting.gif" alt="MuJoCo Conveyor Simulation" width="420" /><br />
+      <a href="outputs/sim_conveyor_sorting.mp4">▶ Full 720p Video (19s)</a>
+    </td>
+  </tr>
+</table>
 
 ### Real-Robot Open-Vocabulary Sorting (Overhead D405 Head Camera)
 
@@ -52,25 +71,6 @@ At runtime on the real robot, **zero cloud VLM calls** are needed: segmentation 
       <sub>Centroid-compensated placement into round gift box</sub><br /><br />
       <img src="outputs/previews/cosmetics_boxing.gif" alt="Cosmetics Boxing Demo" width="420" /><br />
       <a href="outputs/sorting/headcamera/化妆品收纳.mp4">▶ Full 720p Video (23s)</a>
-    </td>
-  </tr>
-</table>
-
-### Side-View Real Hardware & MuJoCo Conveyor Simulation
-
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <strong>Real-Robot Dual-Box Sorting (Side View)</strong><br />
-      <sub>LiteArm SE + LiteGrip sorting desktop items on workstation</sub><br /><br />
-      <img src="outputs/previews/litearm_sorting_demo.gif" alt="LiteArm Real Sorting Side View" height="320" /><br />
-      <a href="outputs/litearm_sorting_demo.mp4">▶ Full Video (41s)</a>
-    </td>
-    <td align="center" width="50%">
-      <strong>MuJoCo Conveyor Belt Multi-Item Simulation</strong><br />
-      <sub>Dynamic belt interception into 4 color-coded bins</sub><br /><br />
-      <img src="outputs/previews/sim_conveyor_sorting.gif" alt="MuJoCo Conveyor Simulation" width="420" /><br />
-      <a href="outputs/sim_conveyor_sorting.mp4">▶ Full 720p Video (19s)</a>
     </td>
   </tr>
 </table>
@@ -138,13 +138,9 @@ Run from the repository root with Python 3.12 and `uv`:
 ```bash
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -r requirements.txt
-
-# Optional: I2RT YAM Pro simulation environment (adds i2rt + Mink)
-uv venv --python 3.12 .venv-yam
-uv pip install --python .venv-yam/bin/python -r requirements-yam.txt
 ```
 
-> **Antigravity Robotics Plugin**: Controllers load skill helpers (`rgb-object-localization`, `i2rt-yam-ik`) from `~/.gemini/config/plugins/robotics` by default. Set `ROBOTICS_PLUGIN_DIR` if using another checkout of [robotics-antigravity-plugin](https://github.com/google-deepmind/robotics-antigravity-plugin).
+> **Antigravity Robotics Plugin**: Controllers load skill helpers (e.g., `rgb-object-localization`) from `~/.gemini/config/plugins/robotics` by default. Set `ROBOTICS_PLUGIN_DIR` if using another checkout of [robotics-antigravity-plugin](https://github.com/google-deepmind/robotics-antigravity-plugin).
 
 If `assets/litearm/` is not present locally, restore it from the local export bundle:
 
@@ -207,12 +203,11 @@ MUJOCO_GL=egl .venv/bin/python -m conveyor_sorting.cli.sort_items_boxes_live \
 ### 4. MuJoCo Simulation, Studio & Tests
 
 ```bash
-# LiteArm & YAM cookie-pack simulation / evaluation / video render
+# LiteArm simulation / evaluation / interactive viewer
 .venv/bin/python -m conveyor_sorting.cli.stage_verify_litearm --stage all
 .venv/bin/python -m conveyor_sorting.cli.eval_litearm
 .venv/bin/python -m conveyor_sorting.cli.viewer_litearm --demo
 .venv/bin/python -m conveyor_sorting.cli.viewer_litearm --multi-item --seed 42
-MUJOCO_GL=egl .venv-yam/bin/python -m conveyor_sorting.cli.eval_yam
 
 # GraspGen / SAM 3 / Cup Sim-to-Real & MuJoCo Studio
 .venv/bin/python -m conveyor_sorting.cli.verify_graspgen_conveyor
@@ -233,9 +228,9 @@ MUJOCO_GL=egl .venv/bin/python -m pytest -v \
 
 | Directory | Role |
 | --- | --- |
-| [`conveyor_sorting/perception/`](conveyor_sorting/perception/) | `BackgroundSceneAnalyzer` & `SharedWorldState` (`async_scene_analyzer.py`), `QwenVLMRemoteClient`, `GraspGenRemoteClient`, `SAM3RemoteClient`, RGB belt tracking. |
-| [`conveyor_sorting/control/`](conveyor_sorting/control/) | LiteArm & YAM cookie controllers, `LiteArmIk`, and multi-item conveyor sorting controller. |
-| [`conveyor_sorting/simulation/`](conveyor_sorting/simulation/) | MuJoCo cookie-pack and multi-item conveyor scene builders, procedural assets, and sorting zones. |
+| [`conveyor_sorting/perception/`](conveyor_sorting/perception/) | `BackgroundSceneAnalyzer` & `SharedWorldState` (`async_scene_analyzer.py`), `QwenVLMRemoteClient`, `GraspGenRemoteClient`, `SAM3RemoteClient`, RGB tracking. |
+| [`conveyor_sorting/control/`](conveyor_sorting/control/) | `LiteArmIk` and LiteArm simulation sorting controllers. |
+| [`conveyor_sorting/simulation/`](conveyor_sorting/simulation/) | MuJoCo scene builders, procedural assets, and sorting zones. |
 | [`conveyor_sorting/cli/`](conveyor_sorting/cli/) | Real-robot sorting (`sort_items_boxes_live.py`), hand-eye calibration (`calibrate_handeye_live.py`), viewers, eval, and verification scripts. |
 | [`litearm_sim2real/`](litearm_sim2real/) | `PickPlaceBoxController`, MuJoCo FK safety fences, real/sim device adapters (`real_devices.py`, `sim_devices.py`), calibration loader (`config_cal.py`), and cup task. |
 | [`thor_sam3_server/`](thor_sam3_server/) & [`thor_vlm_graspgen_server/`](thor_vlm_graspgen_server/) | Jetson Thor edge servers for SAM 3 (`:8765`), RealSense RGB-D (`:8766`), Qwen3.5-9B Docker (`:8767`), and GraspGen 6-DoF Docker (`:8768`). |
