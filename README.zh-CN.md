@@ -16,6 +16,17 @@
 | [`integrations/`](integrations/) 和 [`thor_sam3_server/`](thor_sam3_server/) | PhyAgentOS profile 导出、MuJoCo Studio 插件和独立部署的 SAM 3 服务。 |
 | [`assets/`](assets/)、[`tests/`](tests/) 和 [`docs/`](docs/) | 模型与纹理、仓库测试和 LiteArm 控制器说明。 |
 
+## 真机分拣演示视频
+
+LiteArm SE + LiteGrip（SAM 3 + Qwen3.5-9B + GraspGen）头视角真机多物体分拣实录：
+
+| 序号 | 场景 | 视频 |
+| --- | --- | --- |
+| 1 | 食品分类 | [食品分类.mp4](outputs/sorting/headcamera/食品分类.mp4) |
+| 2 | 玩具分类 | [玩具分拣.mp4](outputs/sorting/headcamera/玩具分拣.mp4) |
+| 3 | 工具分格收纳 | [工具收纳.mp4](outputs/sorting/headcamera/工具收纳.mp4) |
+| 4 | 化妆品入盒 | [化妆品收纳.mp4](outputs/sorting/headcamera/化妆品收纳.mp4) |
+
 ## 本地运行
 
 在项目根目录用 Python 3.12 和 `uv` 运行以下命令。LiteArm 环境包含仿真和控制器依赖，

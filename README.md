@@ -18,6 +18,17 @@ its controller between simulation and hardware.
 | [`integrations/`](integrations/) and [`thor_sam3_server/`](thor_sam3_server/) | PhyAgentOS profile export, MuJoCo Studio plugins, and the separately deployed SAM 3 server. |
 | [`assets/`](assets/), [`tests/`](tests/) and [`docs/`](docs/) | Models and textures, repository tests, and LiteArm controller references. |
 
+## Real-machine sorting demos
+
+Head-camera recordings of real-machine multi-item sorting with LiteArm SE + LiteGrip (SAM 3 + Qwen3.5-9B + GraspGen):
+
+| # | Scenario | Video |
+| --- | --- | --- |
+| 1 | Food Sorting (食品分类) | [食品分类.mp4](outputs/sorting/headcamera/食品分类.mp4) |
+| 2 | Toy Sorting (玩具分类) | [玩具分拣.mp4](outputs/sorting/headcamera/玩具分拣.mp4) |
+| 3 | Tool Compartment Organization (工具分格收纳) | [工具收纳.mp4](outputs/sorting/headcamera/工具收纳.mp4) |
+| 4 | Cosmetics Boxing (化妆品入盒) | [化妆品收纳.mp4](outputs/sorting/headcamera/化妆品收纳.mp4) |
+
 ## Run locally
 
 Run from the project root with Python 3.12 and `uv`. The LiteArm environment
